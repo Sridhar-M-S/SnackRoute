@@ -366,6 +366,14 @@ class MainActivity : ComponentActivity() {
                                         )
                                     }
                                 }
+                                if (navigationHistory.contains("MonthlyDistributionTimeline")) {
+                                    Box(modifier = if (currentTab == "MonthlyDistributionTimeline") Modifier.fillMaxSize() else Modifier.size(0.dp).graphicsLayer { alpha = 0f }) {
+                                        MonthlyDistributionTimelineScreen(
+                                            viewModel = viewModel,
+                                            onBack = { navigateBack() }
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

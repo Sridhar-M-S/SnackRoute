@@ -605,6 +605,17 @@ fun DashboardScreen(
                     },
                     actions = {
                         IconButton(
+                            onClick = { onNavigateToTab("MonthlyDistributionTimeline") },
+                            modifier = Modifier.testTag("monthly_distribution_timeline_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.BarChart,
+                                contentDescription = "Monthly Distribution Timeline",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(26.dp)
+                            )
+                        }
+                        IconButton(
                             onClick = { onNavigateToTab("SalesCalendar") },
                             modifier = Modifier.testTag("sales_calendar_button")
                         ) {

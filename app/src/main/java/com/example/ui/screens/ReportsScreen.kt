@@ -52,7 +52,11 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.SalesEntry
 import com.example.ui.AppViewModel
 import com.example.utils.Exporter
 import java.text.SimpleDateFormat
@@ -79,11 +83,93 @@ data class ProductPerformance(
 
 data class MonthlyData(
     val monthYear: String,
+    val fullMonthName: String = monthYear.substringBefore(" "),
     val totalPackets: Int,
     val totalSales: Double,
     val totalProfit: Double,
-    val transactionCount: Int
+    val transactionCount: Int,
+    val year: Int = 0,
+    val month: Int = 0,
+    val startDay: Int = 1,
+    val endDay: Int = 1
 )
+
+fun formatExactCurrency(amount: Double): String {
+    val absAmount = kotlin.math.abs(amount)
+    val prefix = if (amount < -0.004) "-₹" else "₹"
+    return if (kotlin.math.abs(absAmount - kotlin.math.round(absAmount)) < 0.005) {
+        "$prefix${kotlin.math.round(absAmount).toInt()}"
+    } else {
+        "$prefix${String.format(Locale.US, "%.2f", absAmount)}"
+    }
+}
+
+fun computeMonthToDateMonthlyData(
+    sales: List<SalesEntry>,
+    referenceDate: Calendar = Calendar.getInstance(),
+    locale: Locale = Locale.getDefault()
+): List<MonthlyData> {
+    if (sales.isEmpty()) return emptyList()
+
+    val todayYear = referenceDate.get(Calendar.YEAR)
+    val todayMonth = referenceDate.get(Calendar.MONTH)
+    val todayDayOfMonth = referenceDate.get(Calendar.DAY_OF_MONTH)
+    val currentMonthKey = todayYear * 12 + todayMonth
+
+    val monthYearFormat = SimpleDateFormat("MMM yyyy", locale)
+    val fullMonthFormat = SimpleDateFormat("MMMM", locale)
+
+    val cal = Calendar.getInstance()
+    val salesByMonthKey = mutableMapOf<Int, MutableList<Pair<Int, SalesEntry>>>()
+
+    for (sale in sales) {
+        cal.timeInMillis = sale.entryDate
+        val y = cal.get(Calendar.YEAR)
+        val m = cal.get(Calendar.MONTH)
+        val d = cal.get(Calendar.DAY_OF_MONTH)
+        val key = y * 12 + m
+        if (key <= currentMonthKey) {
+            salesByMonthKey.getOrPut(key) { mutableListOf() }.add(d to sale)
+        }
+    }
+
+    // Always include the current month even if no current-month sales exist before today's cutoff
+    if (!salesByMonthKey.containsKey(currentMonthKey)) {
+        salesByMonthKey[currentMonthKey] = mutableListOf()
+    }
+
+    return salesByMonthKey.keys.sorted().map { key ->
+        val year = key / 12
+        val month = key % 12
+        val monthCal = Calendar.getInstance().apply {
+            clear()
+            set(Calendar.YEAR, year)
+            set(Calendar.MONTH, month)
+            set(Calendar.DAY_OF_MONTH, 1)
+            set(Calendar.HOUR_OF_DAY, 12)
+        }
+        val maxDayInMonth = monthCal.getActualMaximum(Calendar.DAY_OF_MONTH)
+        val effectiveEndDay = minOf(todayDayOfMonth, maxDayInMonth)
+
+        val entriesInMtdRange = salesByMonthKey[key]
+            .orEmpty()
+            .filter { (dayOfMonth, _) -> dayOfMonth in 1..effectiveEndDay }
+            .map { it.second }
+
+        MonthlyData(
+            monthYear = monthYearFormat.format(monthCal.time),
+            fullMonthName = fullMonthFormat.format(monthCal.time),
+            totalPackets = entriesInMtdRange.sumOf { it.packetsSold },
+            totalSales = entriesInMtdRange.sumOf { it.totalAmount },
+            totalProfit = entriesInMtdRange.sumOf { it.totalProfit },
+            transactionCount = entriesInMtdRange.size,
+            year = year,
+            month = month,
+            startDay = 1,
+            endDay = effectiveEndDay
+        )
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -118,7 +204,9 @@ fun ReportsScreen(
     // --- Chart State ---
     var chartType by remember { mutableStateOf("Bar") } // Bar, Line
     var chartMetric by remember { mutableStateOf("Packets") } // Packets, Sales, Profit, Transactions
-    var selectedMonthData by remember { mutableStateOf<MonthlyData?>(null) }
+    var selectedMonthYear by remember { mutableStateOf<String?>(null) }
+
+    val currentDayKey = rememberCurrentDayKey()
 
     // --- Date Calculators ---
     val startOfDay = { timestamp: Long ->
@@ -221,24 +309,16 @@ fun ReportsScreen(
         }
     }
 
-    val monthlySalesData = remember(filteredSalesForProducts) {
-        filteredSalesForProducts.groupBy {
-            SimpleDateFormat("MMM yyyy", Locale.getDefault()).format(Date(it.entryDate))
-        }.map { (monthYear, entries) ->
-            MonthlyData(
-                monthYear = monthYear,
-                totalPackets = entries.sumOf { it.packetsSold },
-                totalSales = entries.sumOf { it.totalAmount },
-                totalProfit = entries.sumOf { it.totalProfit },
-                transactionCount = entries.size
-            )
-        }.sortedBy {
-            try {
-                SimpleDateFormat("MMM yyyy", Locale.getDefault()).parse(it.monthYear)?.time ?: 0L
-            } catch (e: Exception) {
-                0L
-            }
+    val monthlySalesData = remember(filteredSalesForProducts, currentDayKey) {
+        val refCal = Calendar.getInstance().apply {
+            set(Calendar.YEAR, currentDayKey.first)
+            set(Calendar.MONTH, currentDayKey.second)
+            set(Calendar.DAY_OF_MONTH, currentDayKey.third)
         }
+        computeMonthToDateMonthlyData(filteredSalesForProducts, refCal)
+    }
+    val selectedMonthData = remember(monthlySalesData, selectedMonthYear) {
+        selectedMonthYear?.let { key -> monthlySalesData.find { it.monthYear == key } }
     }
 
     val productPerformances = remember(filteredSalesForProducts) {
@@ -472,38 +552,17 @@ fun ReportsScreen(
                         }
 
                         item {
-                            Card(
-                                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-                            ) {
-                                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        FilterDropdown(
-                                            label = "Type",
-                                            selected = chartType,
-                                            options = listOf("Bar", "Line"),
-                                            onSelected = { chartType = it },
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        FilterDropdown(
-                                            label = "Metric",
-                                            selected = chartMetric,
-                                            options = listOf("Packets", "Sales", "Profit", "Transactions"),
-                                            onSelected = { chartMetric = it },
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                    }
-                                    MonthlyChart(
-                                        data = monthlySalesData,
-                                        chartType = chartType,
-                                        chartMetric = chartMetric,
-                                        onMonthSelected = { selectedMonthData = it }
-                                    )
-                                    selectedMonthData?.let {
-                                        Text("Selected: ${it.monthYear} - ${chartMetric}: ${when(chartMetric){"Packets" -> it.totalPackets; "Sales" -> "₹${it.totalSales}"; "Profit" -> "₹${it.totalProfit}"; else -> it.transactionCount}}", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
-                                    }
-                                }
-                            }
+                            MonthlyDistributionTimelineCard(
+                                data = monthlySalesData,
+                                chartType = chartType,
+                                onChartTypeChange = { chartType = it },
+                                chartMetric = chartMetric,
+                                onChartMetricChange = { chartMetric = it },
+                                todayDayOfMonth = currentDayKey.third,
+                                selectedMonthYear = selectedMonthYear,
+                                onMonthSelected = { selectedMonthYear = it.monthYear },
+                                selectedMonthData = selectedMonthData
+                            )
                         }
                     }
 
@@ -1087,10 +1146,185 @@ fun ReportStatCard(
 }
 
 @Composable
+fun rememberCurrentDayKey(): Triple<Int, Int, Int> {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var currentDayKey by remember {
+        val c = Calendar.getInstance()
+        mutableStateOf(Triple(c.get(Calendar.YEAR), c.get(Calendar.MONTH), c.get(Calendar.DAY_OF_MONTH)))
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val c = Calendar.getInstance()
+                val newKey = Triple(c.get(Calendar.YEAR), c.get(Calendar.MONTH), c.get(Calendar.DAY_OF_MONTH))
+                if (newKey != currentDayKey) {
+                    currentDayKey = newKey
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+    LaunchedEffect(Unit) {
+        while (true) {
+            kotlinx.coroutines.delay(60_000L)
+            val c = Calendar.getInstance()
+            val newKey = Triple(c.get(Calendar.YEAR), c.get(Calendar.MONTH), c.get(Calendar.DAY_OF_MONTH))
+            if (newKey != currentDayKey) {
+                currentDayKey = newKey
+            }
+        }
+    }
+    return currentDayKey
+}
+
+@Composable
+fun MonthlyDistributionTimelineCard(
+    data: List<MonthlyData>,
+    chartType: String,
+    onChartTypeChange: (String) -> Unit,
+    chartMetric: String,
+    onChartMetricChange: (String) -> Unit,
+    todayDayOfMonth: Int,
+    selectedMonthYear: String?,
+    onMonthSelected: (MonthlyData) -> Unit,
+    selectedMonthData: MonthlyData?,
+    modifier: Modifier = Modifier
+) {
+    Card(
+        modifier = modifier.fillMaxWidth().padding(vertical = 8.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterDropdown(
+                    label = "Type",
+                    selected = chartType,
+                    options = listOf("Bar", "Line"),
+                    onSelected = onChartTypeChange,
+                    modifier = Modifier.weight(1f)
+                )
+                FilterDropdown(
+                    label = "Metric",
+                    selected = chartMetric,
+                    options = listOf("Packets", "Sales", "Profit", "Transactions"),
+                    onSelected = onChartMetricChange,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            MonthlyChart(
+                data = data,
+                chartType = chartType,
+                chartMetric = chartMetric,
+                todayDayOfMonth = todayDayOfMonth,
+                selectedMonthYear = selectedMonthYear,
+                onMonthSelected = onMonthSelected
+            )
+            selectedMonthData?.let {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp)
+                        .testTag("monthly_selected_summary"),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "Selected: ${it.fullMonthName} ${it.year}",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = "${it.fullMonthName} ${it.startDay}–${it.endDay}:",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    when (chartMetric) {
+                        "Packets" -> {
+                            Text(
+                                text = "Packets: ${it.totalPackets}",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Profit: ${formatExactCurrency(it.totalProfit)}",
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 12.sp,
+                                color = Color(0xFF4CAF50)
+                            )
+                        }
+                        "Profit" -> {
+                            Text(
+                                text = "Profit: ${formatExactCurrency(it.totalProfit)}",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                color = Color(0xFF4CAF50)
+                            )
+                            Text(
+                                text = "Packets: ${it.totalPackets}",
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        "Sales" -> {
+                            Text(
+                                text = "Sales: ${formatExactCurrency(it.totalSales)}",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Packets: ${it.totalPackets}",
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "Profit: ${formatExactCurrency(it.totalProfit)}",
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 12.sp,
+                                color = Color(0xFF4CAF50)
+                            )
+                        }
+                        else -> {
+                            Text(
+                                text = "Transactions: ${it.transactionCount}",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Packets: ${it.totalPackets}",
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "Profit: ${formatExactCurrency(it.totalProfit)}",
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 12.sp,
+                                color = Color(0xFF4CAF50)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun MonthlyChart(
     data: List<MonthlyData>,
     chartType: String,
     chartMetric: String,
+    todayDayOfMonth: Int = Calendar.getInstance().get(Calendar.DAY_OF_MONTH),
+    selectedMonthYear: String? = null,
     onMonthSelected: (MonthlyData) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -1103,7 +1337,7 @@ fun MonthlyChart(
 
     // Display Range
     Text(
-        text = "Showing Data: ${data.first().monthYear} → ${data.last().monthYear}",
+        text = "Showing Data: ${data.first().monthYear} → ${data.last().monthYear} (Day 1–$todayDayOfMonth)",
         style = MaterialTheme.typography.labelSmall,
         modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
         textAlign = TextAlign.Center
@@ -1111,14 +1345,21 @@ fun MonthlyChart(
 
     val maxVal = when (chartMetric) {
         "Packets" -> data.maxOf { it.totalPackets }.toDouble().coerceAtLeast(1.0)
-        "Sales" -> data.maxOf { it.totalSales }.coerceAtLeast(1.0)
-        "Profit" -> data.maxOf { it.totalProfit }.coerceAtLeast(1.0)
+        "Sales" -> data.maxOf { it.totalSales.coerceAtLeast(0.0) }.coerceAtLeast(1.0)
+        "Profit" -> data.maxOf { it.totalProfit.coerceAtLeast(0.0) }.coerceAtLeast(1.0)
         else -> data.maxOf { it.transactionCount }.toDouble().coerceAtLeast(1.0)
     }
 
     if (chartType == "Bar") {
+        val barListState = rememberLazyListState()
+        LaunchedEffect(data.size) {
+            if (data.isNotEmpty()) {
+                barListState.scrollToItem(data.lastIndex)
+            }
+        }
         LazyRow(
-            modifier = modifier.fillMaxWidth().height(200.dp),
+            state = barListState,
+            modifier = modifier.fillMaxWidth().height(210.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             contentPadding = PaddingValues(horizontal = 16.dp)
         ) {
@@ -1129,11 +1370,22 @@ fun MonthlyChart(
                     "Profit" -> item.totalProfit
                     else -> item.transactionCount.toDouble()
                 }
-                val barHeight = ((value / maxVal) * 100.0).coerceAtLeast(10.0)
+                val barHeight = if (value <= 0.0) 4.0 else ((value / maxVal) * 100.0).coerceAtLeast(10.0)
+                val valueLabel = when (chartMetric) {
+                    "Packets" -> "${item.totalPackets}"
+                    "Sales" -> formatExactCurrency(item.totalSales)
+                    "Profit" -> formatExactCurrency(item.totalProfit)
+                    else -> "${item.transactionCount}"
+                }
+                val isSelected = selectedMonthYear == item.monthYear
 
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.width(40.dp).clickable { onMonthSelected(item) }
+                    modifier = Modifier
+                        .widthIn(min = 48.dp)
+                        .clickable { onMonthSelected(item) }
+                        .padding(horizontal = 2.dp)
+                        .testTag("monthly_bar_${item.monthYear}")
                 ) {
                     // Chart Element
                     Box(
@@ -1146,17 +1398,30 @@ fun MonthlyChart(
                             modifier = Modifier
                                 .width(32.dp)
                                 .height(barHeight.dp)
-                                .background(Color(0xFF6200EE), RoundedCornerShape(topStart = 4.dp, topEnd = 4.dp))
+                                .background(
+                                    color = if (isSelected) Color(0xFF8E24AA) else Color(0xFF6200EE),
+                                    shape = RoundedCornerShape(topStart = 4.dp, topEnd = 4.dp)
+                                )
                         )
                     }
                     
                     // Month Label
-                    Spacer(modifier = Modifier.height(8.dp))
+                    Spacer(modifier = Modifier.height(6.dp))
                     Text(
                         text = item.monthYear.substringBefore(" "),
                         fontSize = 10.sp,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
+                    )
+                    // Exact Value Label
+                    Text(
+                        text = valueLabel,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }
@@ -1198,7 +1463,7 @@ fun MonthlyChart(
                         "Sales" -> item.totalSales
                         "Profit" -> item.totalProfit
                         else -> item.transactionCount.toDouble()
-                    }
+                    }.coerceAtLeast(0.0)
                     val x = paddingStartPx + index * itemWidthPx + (40.dp.toPx() / 2f)
                     val y = canvasHeight - bottomPadding - ((value / maxVal) * chartHeight).toFloat()
                     Offset(x, y)
@@ -1273,17 +1538,11 @@ fun MonthlyChart(
                     
                     // Draw value above point
                     val item = data[index]
-                    val value = when (chartMetric) {
-                        "Packets" -> item.totalPackets.toDouble()
-                        "Sales" -> item.totalSales
-                        "Profit" -> item.totalProfit
-                        else -> item.transactionCount.toDouble()
-                    }
                     val valueStr = when (chartMetric) {
-                        "Packets" -> "${value.toInt()}"
-                        "Sales" -> "₹${value.toInt()}"
-                        "Profit" -> "₹${value.toInt()}"
-                        else -> "${value.toInt()}"
+                        "Packets" -> "${item.totalPackets}"
+                        "Sales" -> formatExactCurrency(item.totalSales)
+                        "Profit" -> formatExactCurrency(item.totalProfit)
+                        else -> "${item.transactionCount}"
                     }
                     drawIntoCanvas { canvas ->
                         canvas.nativeCanvas.drawText(valueStr, point.x, point.y - 10.dp.toPx(), textPaint)
@@ -1323,6 +1582,7 @@ fun MonthlyChart(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FilterDropdown(
     label: String,
@@ -1332,10 +1592,16 @@ fun FilterDropdown(
     modifier: Modifier = Modifier
 ) {
     var expanded by remember { mutableStateOf(false) }
-    Box(modifier = modifier) {
+    ExposedDropdownMenuBox(
+        expanded = expanded,
+        onExpandedChange = { expanded = !expanded },
+        modifier = modifier
+    ) {
         OutlinedButton(
-            onClick = { expanded = true },
-            modifier = Modifier.fillMaxWidth(),
+            onClick = { expanded = !expanded },
+            modifier = Modifier
+                .menuAnchor()
+                .fillMaxWidth(),
             shape = RoundedCornerShape(8.dp),
             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
         ) {
@@ -1363,7 +1629,7 @@ fun FilterDropdown(
                 )
             }
         }
-        DropdownMenu(
+        ExposedDropdownMenu(
             expanded = expanded,
             onDismissRequest = { expanded = false }
         ) {

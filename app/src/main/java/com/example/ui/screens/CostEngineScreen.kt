@@ -218,6 +218,7 @@ fun CostEngineScreen(
     val ingredients by viewModel.allIngredients.collectAsState()
     val purchases by viewModel.allIngredientPurchases.collectAsState()
     val calculations by viewModel.allCostCalculations.collectAsState()
+    val allCalculationItems by viewModel.allCalculationItems.collectAsState()
 
     var activeTab by remember { mutableStateOf(0) } // 0: Calculate Cost, 1: Ingredient Master
 
@@ -232,7 +233,9 @@ fun CostEngineScreen(
     var ingredientUsages by remember { mutableStateOf(mapOf<Int, Double>()) }
     var ingredientUnits by remember { mutableStateOf(mapOf<Int, String>()) }
     var showHistoryDialog by remember { mutableStateOf(false) }
-    var historicalItemsMap by remember { mutableStateOf<Map<Int, List<CostCalculationItem>>>(emptyMap()) }
+    val historicalItemsMap = remember(allCalculationItems) {
+        allCalculationItems.groupBy { it.costCalculationId }
+    }
 
     // --- Hoisted States for Tab 1: Ingredient Master ---
     var searchQuery by remember { mutableStateOf("") }
@@ -370,8 +373,7 @@ fun CostEngineScreen(
                         onIngredientUnitsChange = { ingredientUnits = it },
                         showHistoryDialog = showHistoryDialog,
                         onShowHistoryDialogChange = { showHistoryDialog = it },
-                        historicalItemsMap = historicalItemsMap,
-                        onHistoricalItemsMapChange = { historicalItemsMap = it }
+                        historicalItemsMap = historicalItemsMap
                     )
                 } else {
                     IngredientMasterTabContent(
@@ -530,8 +532,7 @@ fun CalculateCostTabContent(
     onIngredientUnitsChange: (Map<Int, String>) -> Unit,
     showHistoryDialog: Boolean,
     onShowHistoryDialogChange: (Boolean) -> Unit,
-    historicalItemsMap: Map<Int, List<CostCalculationItem>>,
-    onHistoricalItemsMapChange: (Map<Int, List<CostCalculationItem>>) -> Unit
+    historicalItemsMap: Map<Int, List<CostCalculationItem>>
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
@@ -637,7 +638,7 @@ fun CalculateCostTabContent(
                 for (item in originalItems) {
                     val currentQty = ingredientUsages[item.ingredientId] ?: 0.0
                     val currentUnit = ingredientUnits[item.ingredientId] ?: item.usageUnit
-                    if (currentQty != item.usageQuantity || currentUnit != item.usageUnit) {
+                    if (Math.abs(currentQty - item.usageQuantity) > 0.0001 || currentUnit != item.usageUnit) {
                         itemsChanged = true
                         break
                     }
@@ -648,42 +649,25 @@ fun CalculateCostTabContent(
         }
     }
 
-    // Fetch snapshot items for historical versions when needed
-    LaunchedEffect(variantCalculations) {
-        val newMap = historicalItemsMap.toMutableMap()
-        var updated = false
-        variantCalculations.forEach { calc ->
-            if (!newMap.containsKey(calc.calculationId)) {
-                val items = viewModel.getCalculationItems(calc.calculationId).first()
-                newMap[calc.calculationId] = items
-                updated = true
-            }
-        }
-        if (updated) {
-            onHistoricalItemsMapChange(newMap)
-        }
-    }
-
     // Automatically pre-load recipe usages from active calculation or editing calculation if it exists
-    LaunchedEffect(selectedPriceId, activeCalculation, editingCalculation) {
+    LaunchedEffect(selectedPriceId, activeCalculation?.calculationId, editingCalculation?.calculationId) {
         val targetCalc = editingCalculation ?: activeCalculation
         if (targetCalc != null) {
-            viewModel.getCalculationItems(targetCalc.calculationId).first().let { items ->
-                val checked = mutableSetOf<Int>()
-                val usages = mutableMapOf<Int, Double>()
-                val units = mutableMapOf<Int, String>()
-                val typed = mutableMapOf<Int, String>()
-                items.forEach { item ->
-                    checked.add(item.ingredientId)
-                    usages[item.ingredientId] = item.usageQuantity
-                    units[item.ingredientId] = item.usageUnit
-                    typed[item.ingredientId] = item.usageQuantity.toString()
-                }
-                onCheckedIngredientsChange(checked)
-                onIngredientUsagesChange(usages)
-                onIngredientUnitsChange(units)
-                typedUsages = typed
+            val items = historicalItemsMap[targetCalc.calculationId] ?: viewModel.getCalculationItems(targetCalc.calculationId).first()
+            val checked = mutableSetOf<Int>()
+            val usages = mutableMapOf<Int, Double>()
+            val units = mutableMapOf<Int, String>()
+            val typed = mutableMapOf<Int, String>()
+            items.forEach { item ->
+                checked.add(item.ingredientId)
+                usages[item.ingredientId] = item.usageQuantity
+                units[item.ingredientId] = item.usageUnit
+                typed[item.ingredientId] = if (item.usageQuantity == 0.0) "" else item.usageQuantity.toString()
             }
+            onCheckedIngredientsChange(checked)
+            onIngredientUsagesChange(usages)
+            onIngredientUnitsChange(units)
+            typedUsages = typed
         } else {
             // Reset
             onCheckedIngredientsChange(emptySet())
@@ -1682,7 +1666,7 @@ fun CalculateCostTabContent(
 
                                 viewModel.updateCostCalculation(updatedCalculation, itemsList)
                                 Toast.makeText(context, "Updated Cost Version v${editingCalculation!!.version}!", Toast.LENGTH_SHORT).show()
-                                onEditingCalculationChange(null)
+                                onEditingCalculationChange(updatedCalculation)
                                 if (isDynamicProfitEnabled) {
                                     viewModel.recalculateHistoricalSales(effectiveDate, true)
                                 }
@@ -1856,6 +1840,21 @@ fun CalculateCostTabContent(
                                                             onSelectedPriceIdChange(priceObj.priceId)
                                                             onEffectiveDateChange(calc.calculationDate)
                                                             onEditingCalculationChange(calc)
+                                                            val items = historicalItemsMap[calc.calculationId] ?: viewModel.getCalculationItems(calc.calculationId).first()
+                                                            val checked = mutableSetOf<Int>()
+                                                            val usages = mutableMapOf<Int, Double>()
+                                                            val units = mutableMapOf<Int, String>()
+                                                            val typed = mutableMapOf<Int, String>()
+                                                            items.forEach { item ->
+                                                                checked.add(item.ingredientId)
+                                                                usages[item.ingredientId] = item.usageQuantity
+                                                                units[item.ingredientId] = item.usageUnit
+                                                                typed[item.ingredientId] = if (item.usageQuantity == 0.0) "" else item.usageQuantity.toString()
+                                                            }
+                                                            onCheckedIngredientsChange(checked)
+                                                            onIngredientUsagesChange(usages)
+                                                            onIngredientUnitsChange(units)
+                                                            typedUsages = typed
                                                             onIsProceededChange(true)
                                                             onShowHistoryDialogChange(false)
                                                         }
