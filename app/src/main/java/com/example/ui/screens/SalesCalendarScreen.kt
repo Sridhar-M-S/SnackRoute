@@ -55,12 +55,15 @@ private data class CalendarDay(
 fun SalesCalendarScreen(
     viewModel: AppViewModel,
     onBack: () -> Unit,
-    onDateSelected: (dateMillis: Long, year: Int, month: Int) -> Unit
+    onDateSelected: (dateMillis: Long, year: Int, month: Int) -> Unit,
+    onViewMonthSales: (year: Int, month: Int) -> Unit
 ) {
     val sales by viewModel.sales.collectAsStateWithLifecycle()
     val viewedYear by viewModel.calendarViewedYear.collectAsStateWithLifecycle()
     val viewedMonth by viewModel.calendarViewedMonth.collectAsStateWithLifecycle()
     val selectedDateMillis by viewModel.calendarSelectedDateMillis.collectAsStateWithLifecycle()
+
+    var showMonthYearPickerDialog by remember { mutableStateOf(false) }
 
     val todayCal = remember { Calendar.getInstance() }
     val todayYear = remember { todayCal.get(Calendar.YEAR) }
@@ -311,7 +314,12 @@ fun SalesCalendarScreen(
 
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { showMonthYearPickerDialog = true }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                            .testTag("calendar_month_year_picker_trigger")
                     ) {
                         Icon(
                             imageVector = Icons.Default.CalendarMonth,
@@ -324,6 +332,94 @@ fun SalesCalendarScreen(
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+
+                    if (showMonthYearPickerDialog) {
+                        var pickerYear by remember { mutableStateOf(viewedYear) }
+                        var pickerMonth by remember { mutableStateOf(viewedMonth) }
+
+                        AlertDialog(
+                            onDismissRequest = { showMonthYearPickerDialog = false },
+                            title = { Text("Select Month & Year", fontWeight = FontWeight.Bold) },
+                            text = {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        IconButton(onClick = { pickerYear -= 1 }) {
+                                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Previous Year")
+                                        }
+                                        Text(
+                                            text = pickerYear.toString(),
+                                            style = MaterialTheme.typography.titleLarge,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        IconButton(onClick = { pickerYear += 1 }) {
+                                            Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Next Year")
+                                        }
+                                    }
+
+                                    val months = listOf(
+                                        "January", "February", "March", "April",
+                                        "May", "June", "July", "August",
+                                        "September", "October", "November", "December"
+                                    )
+
+                                    LazyVerticalGrid(
+                                        columns = GridCells.Fixed(3),
+                                        modifier = Modifier.fillMaxWidth().height(200.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        items(months.size) { index ->
+                                            val isSelected = (index == pickerMonth)
+                                            Surface(
+                                                onClick = { pickerMonth = index },
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                                                modifier = Modifier.height(44.dp)
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                                                    Text(
+                                                        text = months[index].take(3),
+                                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                                        color = if (isSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        fontSize = 13.sp
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                Button(
+                                    onClick = {
+                                        viewModel.setCalendarMonth(pickerYear, pickerMonth)
+                                        showMonthYearPickerDialog = false
+                                    },
+                                    modifier = Modifier.testTag("confirm_month_year_button")
+                                ) {
+                                    Text("OK")
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(
+                                    onClick = { showMonthYearPickerDialog = false },
+                                    modifier = Modifier.testTag("cancel_month_year_button")
+                                ) {
+                                    Text("Cancel")
+                                }
+                            },
+                            modifier = Modifier.testTag("month_year_picker_dialog")
                         )
                     }
 
@@ -412,6 +508,34 @@ fun SalesCalendarScreen(
                         )
                     }
                 }
+            }
+
+            // --- View Month Sales Filter Button ---
+            OutlinedButton(
+                onClick = {
+                    onViewMonthSales(viewedYear, viewedMonth)
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("view_month_sales_filter_button"),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.2f),
+                    contentColor = MaterialTheme.colorScheme.primary
+                ),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f))
+            ) {
+                Icon(
+                    imageVector = Icons.Default.CalendarMonth,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "View Sales for $monthName (From-To Filter)",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp
+                )
             }
 
             // --- Weekday Headers ---

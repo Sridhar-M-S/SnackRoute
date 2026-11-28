@@ -1582,7 +1582,6 @@ fun MonthlyChart(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FilterDropdown(
     label: String,
@@ -1592,16 +1591,10 @@ fun FilterDropdown(
     modifier: Modifier = Modifier
 ) {
     var expanded by remember { mutableStateOf(false) }
-    ExposedDropdownMenuBox(
-        expanded = expanded,
-        onExpandedChange = { expanded = !expanded },
-        modifier = modifier
-    ) {
+    Box(modifier = modifier) {
         OutlinedButton(
-            onClick = { expanded = !expanded },
-            modifier = Modifier
-                .menuAnchor()
-                .fillMaxWidth(),
+            onClick = { expanded = true },
+            modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(8.dp),
             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
         ) {
@@ -1629,7 +1622,7 @@ fun FilterDropdown(
                 )
             }
         }
-        ExposedDropdownMenu(
+        DropdownMenu(
             expanded = expanded,
             onDismissRequest = { expanded = false }
         ) {

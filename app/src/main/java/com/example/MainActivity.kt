@@ -355,6 +355,11 @@ class MainActivity : ComponentActivity() {
                                                 viewModel.selectCalendarDateAndOpenSales(dateMillis, year, month)
                                                 navigateToChildTab("Sales")
                                             }
+                                            ,
+                                            onViewMonthSales = { year, month ->
+                                                viewModel.selectCalendarMonthAndOpenSales(year, month)
+                                                navigateToChildTab("Sales")
+                                            }
                                         )
                                     }
                                 }

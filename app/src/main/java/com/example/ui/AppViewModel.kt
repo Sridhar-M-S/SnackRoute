@@ -2383,6 +2383,49 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         setSalesDateFilter(dateMillis)
     }
 
+    fun setSalesMonthFilter(year: Int, month: Int) {
+        val cal = java.util.Calendar.getInstance().apply {
+            set(java.util.Calendar.YEAR, year)
+            set(java.util.Calendar.MONTH, month)
+            set(java.util.Calendar.DAY_OF_MONTH, 1)
+            set(java.util.Calendar.HOUR_OF_DAY, 0)
+            set(java.util.Calendar.MINUTE, 0)
+            set(java.util.Calendar.SECOND, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }
+        val startMillis = cal.timeInMillis
+
+        val lastDay = cal.getActualMaximum(java.util.Calendar.DAY_OF_MONTH)
+        val calEnd = java.util.Calendar.getInstance().apply {
+            set(java.util.Calendar.YEAR, year)
+            set(java.util.Calendar.MONTH, month)
+            set(java.util.Calendar.DAY_OF_MONTH, lastDay)
+            set(java.util.Calendar.HOUR_OF_DAY, 23)
+            set(java.util.Calendar.MINUTE, 59)
+            set(java.util.Calendar.SECOND, 59)
+            set(java.util.Calendar.MILLISECOND, 999)
+        }
+        val endMillis = calEnd.timeInMillis
+
+        salesFilterStartDate.value = startMillis
+        salesFilterEndDate.value = endMillis
+        salesFilterStatus.value = null
+        salesFilterShopNumber.value = null
+        salesSearchQuery.value = ""
+        salesFilterCategory.value = null
+        salesFilterProductName.value = null
+        salesFilterSellingPrice.value = null
+        _salesFilterTodayTrigger.value = false
+    }
+
+    fun selectCalendarMonthAndOpenSales(year: Int, month: Int) {
+        calendarViewedYear.value = year
+        calendarViewedMonth.value = month
+        isSalesOpenedFromCalendar.value = true
+        isCalendarViewOpen.value = false
+        setSalesMonthFilter(year, month)
+    }
+
     fun returnFromSalesToCalendar() {
         isSalesOpenedFromCalendar.value = false
         isCalendarViewOpen.value = true
@@ -2434,7 +2477,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun setPendingSalesFilter() {
         salesFilterStartDate.value = null
         salesFilterEndDate.value = null
-        salesFilterStatus.value = "Pending"
+        salesFilterStatus.value = "Pending & Partially Paid"
         _salesFilterTodayTrigger.value = false
         salesFilterShopNumber.value = null
         salesSearchQuery.value = ""

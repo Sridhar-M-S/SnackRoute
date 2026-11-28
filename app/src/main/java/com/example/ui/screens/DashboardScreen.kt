@@ -163,6 +163,10 @@ fun DashboardScreen(
         val todayPendingAmountVal = todaySalesEntries.sumOf { it.pendingBalanceAmount }
         val todayCollectedAmountVal = (todayRevenueVal - todayPendingAmountVal).coerceAtLeast(0.0)
         val todayProfitValCalc = todaySalesEntries.sumOf { it.totalProfit }
+        val todayProfitInHandVal = todaySalesEntries.sumOf { sale ->
+            if (sale.totalAmount <= 0.0) 0.0
+            else sale.totalProfit * (sale.actualPaidAmount / sale.totalAmount).coerceIn(0.0, 1.0)
+        }
         val todayPacketsReturnedVal = todaySalesEntries.sumOf { it.packetsReturned }
         val todayReturnReductionVal = todaySalesEntries.sumOf { it.packetsReturned * it.ratePerPacket }
         val todayCustomPriceReductionVal = todaySalesEntries.sumOf { sale ->
@@ -225,6 +229,7 @@ fun DashboardScreen(
             todayCollectedAmount = todayCollectedAmountVal,
             todayPendingAmount = todayPendingAmountVal,
             todayProfit = todayProfitValCalc,
+            todayProfitInHand = todayProfitInHandVal,
             monthlyProfit = monthlyProfitVal,
             pendingCollections = pendingCollectionsVal,
             productSales = productSalesVal,
@@ -264,6 +269,7 @@ fun DashboardScreen(
     val todayPaidEntries = stats.todayPaidEntries
     val todayPendingEntries = stats.todayPendingEntries
     val todayProfit = stats.todayProfit
+    val todayProfitInHand = stats.todayProfitInHand
     val monthlyProfit = stats.monthlyProfit
     val pendingCollections = stats.pendingCollections
     val productSales = stats.productSales
@@ -823,6 +829,7 @@ fun DashboardScreen(
                     ) {
                         BentoProfitCard(
                             profit = todayProfit,
+                            profitInHand = todayProfitInHand,
                             onClick = {
                                 viewModel.setSalesDateFilterToToday()
                                 onNavigateToTab("Sales")
@@ -2398,11 +2405,12 @@ fun BentoSalesCard(
 @Composable
 fun BentoProfitCard(
     profit: Double,
+    profitInHand: Double,
     onClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     Card(
-        modifier = if (onClick != null) modifier.height(140.dp).clickable(onClick = onClick) else modifier.height(140.dp),
+        modifier = if (onClick != null) modifier.height(150.dp).clickable(onClick = onClick) else modifier.height(150.dp),
         shape = RoundedCornerShape(28.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surface
@@ -2412,9 +2420,9 @@ fun BentoProfitCard(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(20.dp)
+                .padding(16.dp)
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     text = "TODAY'S PROFIT",
                     fontSize = 10.sp,
@@ -2422,17 +2430,19 @@ fun BentoProfitCard(
                     letterSpacing = 1.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Spacer(modifier = Modifier.height(4.dp))
+                Spacer(modifier = Modifier.height(2.dp))
                 Text(
                     text = "₹${"%,.2f".format(profit)}",
-                    fontSize = 22.sp,
+                    fontSize = 20.sp,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.primary
                 )
+                Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = "Calculated Live",
+                    text = "Profit In Hand: ₹${"%,.2f".format(profitInHand)}",
                     fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color(0xFF2E7D32)
                 )
             }
             Icon(
@@ -3731,6 +3741,7 @@ data class DashboardStats(
     val todayCollectedAmount: Double = 0.0,
     val todayPendingAmount: Double = 0.0,
     val todayProfit: Double,
+    val todayProfitInHand: Double = 0.0,
     val monthlyProfit: Double,
     val pendingCollections: Double,
     val productSales: Map<String, Int>,

@@ -214,7 +214,8 @@ fun SalesScreen(
             // Product filter
             val matchProduct = filterProductName == null || sale.productName == filterProductName
             // Status filter
-            val matchStatus = filterStatus == null || sale.status == filterStatus
+            val matchStatus = filterStatus == null || sale.status == filterStatus ||
+                    (filterStatus == "Pending & Partially Paid" && (sale.status == "Pending" || sale.status == "Partially Paid"))
 
             // Date Range filter (normalized start and end of day)
             val matchDate = run {
@@ -697,7 +698,7 @@ fun SalesScreen(
                                     }
                                     DropdownMenu(expanded = statusFilterExp, onDismissRequest = { statusFilterExp = false }) {
                                         DropdownMenuItem(text = { Text("All Statuses") }, onClick = { filterStatus = null; statusFilterExp = false })
-                                        listOf("Paid", "Pending", "Partially Paid").forEach { st ->
+                                        listOf("Paid", "Pending", "Partially Paid", "Pending & Partially Paid").forEach { st ->
                                             DropdownMenuItem(text = { Text(st) }, onClick = { filterStatus = st; statusFilterExp = false })
                                         }
                                     }
