@@ -150,7 +150,7 @@ fun computeMonthToDateMonthlyData(
             set(Calendar.HOUR_OF_DAY, 12)
         }
         val maxDayInMonth = monthCal.getActualMaximum(Calendar.DAY_OF_MONTH)
-        val effectiveEndDay = if (isMonthToDate && (year == todayYear && month == todayMonth)) {
+        val effectiveEndDay = if (isMonthToDate) {
             minOf(todayDayOfMonth, maxDayInMonth)
         } else {
             maxDayInMonth
