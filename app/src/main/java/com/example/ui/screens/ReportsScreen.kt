@@ -107,7 +107,8 @@ fun formatExactCurrency(amount: Double): String {
 fun computeMonthToDateMonthlyData(
     sales: List<SalesEntry>,
     referenceDate: Calendar = Calendar.getInstance(),
-    locale: Locale = Locale.getDefault()
+    locale: Locale = Locale.getDefault(),
+    isMonthToDate: Boolean = true
 ): List<MonthlyData> {
     if (sales.isEmpty()) return emptyList()
 
@@ -149,7 +150,11 @@ fun computeMonthToDateMonthlyData(
             set(Calendar.HOUR_OF_DAY, 12)
         }
         val maxDayInMonth = monthCal.getActualMaximum(Calendar.DAY_OF_MONTH)
-        val effectiveEndDay = minOf(todayDayOfMonth, maxDayInMonth)
+        val effectiveEndDay = if (isMonthToDate && (year == todayYear && month == todayMonth)) {
+            minOf(todayDayOfMonth, maxDayInMonth)
+        } else {
+            maxDayInMonth
+        }
 
         val entriesInMtdRange = salesByMonthKey[key]
             .orEmpty()
@@ -309,13 +314,14 @@ fun ReportsScreen(
         }
     }
 
-    val monthlySalesData = remember(filteredSalesForProducts, currentDayKey) {
+    var isMonthToDate by remember { mutableStateOf(true) }
+    val monthlySalesData = remember(filteredSalesForProducts, currentDayKey, isMonthToDate) {
         val refCal = Calendar.getInstance().apply {
             set(Calendar.YEAR, currentDayKey.first)
             set(Calendar.MONTH, currentDayKey.second)
             set(Calendar.DAY_OF_MONTH, currentDayKey.third)
         }
-        computeMonthToDateMonthlyData(filteredSalesForProducts, refCal)
+        computeMonthToDateMonthlyData(filteredSalesForProducts, refCal, isMonthToDate = isMonthToDate)
     }
     val selectedMonthData = remember(monthlySalesData, selectedMonthYear) {
         selectedMonthYear?.let { key -> monthlySalesData.find { it.monthYear == key } }
@@ -561,7 +567,9 @@ fun ReportsScreen(
                                 todayDayOfMonth = currentDayKey.third,
                                 selectedMonthYear = selectedMonthYear,
                                 onMonthSelected = { selectedMonthYear = it.monthYear },
-                                selectedMonthData = selectedMonthData
+                                selectedMonthData = selectedMonthData,
+                                isMonthToDate = isMonthToDate,
+                                onToggleMonthMode = { isMonthToDate = !isMonthToDate }
                             )
                         }
                     }
@@ -1191,6 +1199,8 @@ fun MonthlyDistributionTimelineCard(
     selectedMonthYear: String?,
     onMonthSelected: (MonthlyData) -> Unit,
     selectedMonthData: MonthlyData?,
+    isMonthToDate: Boolean = true,
+    onToggleMonthMode: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Card(
@@ -1214,13 +1224,29 @@ fun MonthlyDistributionTimelineCard(
                     modifier = Modifier.weight(1f)
                 )
             }
+            OutlinedButton(
+                onClick = onToggleMonthMode,
+                modifier = Modifier.fillMaxWidth().testTag("toggle_month_mode_button"),
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.2f),
+                    contentColor = MaterialTheme.colorScheme.primary
+                )
+            ) {
+                Text(
+                    text = if (isMonthToDate) "Mode: Month-to-Date (Day 1–Current)" else "Mode: Full Month (All Days)",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp
+                )
+            }
             MonthlyChart(
                 data = data,
                 chartType = chartType,
                 chartMetric = chartMetric,
                 todayDayOfMonth = todayDayOfMonth,
                 selectedMonthYear = selectedMonthYear,
-                onMonthSelected = onMonthSelected
+                onMonthSelected = onMonthSelected,
+                isMonthToDate = isMonthToDate
             )
             selectedMonthData?.let {
                 Column(
@@ -1326,6 +1352,7 @@ fun MonthlyChart(
     todayDayOfMonth: Int = Calendar.getInstance().get(Calendar.DAY_OF_MONTH),
     selectedMonthYear: String? = null,
     onMonthSelected: (MonthlyData) -> Unit,
+    isMonthToDate: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     if (data.isEmpty()) {
@@ -1336,8 +1363,13 @@ fun MonthlyChart(
     }
 
     // Display Range
+    val rangeText = if (isMonthToDate) {
+        "Showing Data: ${data.first().monthYear} → ${data.last().monthYear} (Day 1–$todayDayOfMonth)"
+    } else {
+        "Showing Data: ${data.first().monthYear} → ${data.last().monthYear} (Full Months)"
+    }
     Text(
-        text = "Showing Data: ${data.first().monthYear} → ${data.last().monthYear} (Day 1–$todayDayOfMonth)",
+        text = rangeText,
         style = MaterialTheme.typography.labelSmall,
         modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
         textAlign = TextAlign.Center

@@ -40,14 +40,15 @@ fun MonthlyDistributionTimelineScreen(
     var chartType by remember { mutableStateOf("Bar") }
     var chartMetric by remember { mutableStateOf("Packets") }
     var selectedMonthYear by remember { mutableStateOf<String?>(null) }
+    var isMonthToDate by remember { mutableStateOf(true) }
 
-    val monthlySalesData = remember(sales, currentDayKey) {
+    val monthlySalesData = remember(sales, currentDayKey, isMonthToDate) {
         val refCal = Calendar.getInstance().apply {
             set(Calendar.YEAR, currentDayKey.first)
             set(Calendar.MONTH, currentDayKey.second)
             set(Calendar.DAY_OF_MONTH, currentDayKey.third)
         }
-        computeMonthToDateMonthlyData(sales, refCal)
+        computeMonthToDateMonthlyData(sales, refCal, isMonthToDate = isMonthToDate)
     }
 
     val selectedMonthData = remember(monthlySalesData, selectedMonthYear) {
@@ -95,7 +96,9 @@ fun MonthlyDistributionTimelineScreen(
                 todayDayOfMonth = currentDayKey.third,
                 selectedMonthYear = selectedMonthYear,
                 onMonthSelected = { selectedMonthYear = it.monthYear },
-                selectedMonthData = selectedMonthData
+                selectedMonthData = selectedMonthData,
+                isMonthToDate = isMonthToDate,
+                onToggleMonthMode = { isMonthToDate = !isMonthToDate }
             )
         }
     }
