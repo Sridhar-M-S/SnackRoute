@@ -314,14 +314,26 @@ fun ReportsScreen(
         }
     }
 
+    val salesForTimeline = remember(
+        sales, filterProduct, filterPrice, selectedLocNum, selectedShopNum
+    ) {
+        sales.filter { sale ->
+            val matchProduct = filterProduct == "All" || sale.productName == filterProduct
+            val matchPrice = targetPriceDouble == null || sale.ratePerPacket == targetPriceDouble
+            val matchLocation = selectedLocNum == "All" || sale.locationNumber == selectedLocNum
+            val matchShop = selectedShopNum == "All" || sale.shopNumber == selectedShopNum
+            matchProduct && matchPrice && matchLocation && matchShop
+        }
+    }
+
     var isMonthToDate by remember { mutableStateOf(true) }
-    val monthlySalesData = remember(filteredSalesForProducts, currentDayKey, isMonthToDate) {
+    val monthlySalesData = remember(salesForTimeline, currentDayKey, isMonthToDate) {
         val refCal = Calendar.getInstance().apply {
             set(Calendar.YEAR, currentDayKey.first)
             set(Calendar.MONTH, currentDayKey.second)
             set(Calendar.DAY_OF_MONTH, currentDayKey.third)
         }
-        computeMonthToDateMonthlyData(filteredSalesForProducts, refCal, isMonthToDate = isMonthToDate)
+        computeMonthToDateMonthlyData(salesForTimeline, refCal, isMonthToDate = isMonthToDate)
     }
     val selectedMonthData = remember(monthlySalesData, selectedMonthYear) {
         selectedMonthYear?.let { key -> monthlySalesData.find { it.monthYear == key } }
