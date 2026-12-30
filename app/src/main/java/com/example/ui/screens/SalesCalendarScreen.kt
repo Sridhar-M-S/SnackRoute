@@ -38,6 +38,13 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
+private data class MonthSalesStats(
+    val totalRevenue: Double,
+    val activeDays: Int,
+    val totalPackets: Int,
+    val totalReceived: Double
+)
+
 private data class CalendarDay(
     val dayNumber: Int,
     val dateMillis: Long,
@@ -46,6 +53,7 @@ private data class CalendarDay(
     val isSelected: Boolean,
     val hasSales: Boolean,
     val totalSalesAmount: Double,
+    val totalAmountReceived: Double,
     val totalPacketsSold: Int,
     val salesCount: Int
 )
@@ -70,12 +78,35 @@ fun SalesCalendarScreen(
     val todayMonth = remember { todayCal.get(Calendar.MONTH) }
     val todayDay = remember { todayCal.get(Calendar.DAY_OF_MONTH) }
 
+    val allInvoices by viewModel.allInvoices.collectAsStateWithLifecycle()
+
     // Map sales by "yyyy-MM-dd" for fast lookups
     val salesByDay = remember(sales) {
         val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US)
         sales.groupBy { sale ->
             sdf.format(Date(sale.entryDate))
         }
+    }
+
+    // Map payments received by "yyyy-MM-dd"
+    val paymentsByDay = remember(sales, allInvoices) {
+        val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        val map = mutableMapOf<String, Double>()
+        for (sale in sales) {
+            val key = sdf.format(Date(sale.entryDate))
+            val returnDed = sale.packetsReturned * sale.ratePerPacket
+            val paid = (sale.actualPaidAmount - returnDed).coerceAtLeast(0.0)
+            if (paid > 0.0) {
+                map[key] = (map[key] ?: 0.0) + paid
+            }
+        }
+        for (inv in allInvoices) {
+            if (inv.paidAmount > 0.0) {
+                val key = sdf.format(Date(inv.invoiceDate))
+                map[key] = (map[key] ?: 0.0) + inv.paidAmount
+            }
+        }
+        map
     }
 
     fun isSameDay(millis1: Long, millis2: Long): Boolean {
@@ -126,6 +157,7 @@ fun SalesCalendarScreen(
             val key = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(padCal.time)
             val daySales = salesByDay[key] ?: emptyList()
             val isSelected = targetSelectedMillis != null && isSameDay(padCal.timeInMillis, targetSelectedMillis)
+            val dayReceived = paymentsByDay[key] ?: 0.0
             days.add(
                 CalendarDay(
                     dayNumber = i,
@@ -133,8 +165,9 @@ fun SalesCalendarScreen(
                     isCurrentMonth = false,
                     isToday = false,
                     isSelected = isSelected,
-                    hasSales = daySales.isNotEmpty(),
+                    hasSales = daySales.isNotEmpty() || dayReceived > 0.0,
                     totalSalesAmount = daySales.sumOf { it.totalAmount },
+                    totalAmountReceived = dayReceived,
                     totalPacketsSold = daySales.sumOf { it.packetsSold },
                     salesCount = daySales.size
                 )
@@ -157,6 +190,7 @@ fun SalesCalendarScreen(
             val isToday = (viewedYear == todayYear && viewedMonth == todayMonth && day == todayDay)
             val isSelected = targetSelectedMillis != null && isSameDay(currentCal.timeInMillis, targetSelectedMillis)
 
+            val dayReceived = paymentsByDay[key] ?: 0.0
             days.add(
                 CalendarDay(
                     dayNumber = day,
@@ -164,8 +198,9 @@ fun SalesCalendarScreen(
                     isCurrentMonth = true,
                     isToday = isToday,
                     isSelected = isSelected,
-                    hasSales = daySales.isNotEmpty(),
+                    hasSales = daySales.isNotEmpty() || dayReceived > 0.0,
                     totalSalesAmount = daySales.sumOf { it.totalAmount },
+                    totalAmountReceived = dayReceived,
                     totalPacketsSold = daySales.sumOf { it.packetsSold },
                     salesCount = daySales.size
                 )
@@ -189,6 +224,7 @@ fun SalesCalendarScreen(
             val key = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(nextCal.time)
             val daySales = salesByDay[key] ?: emptyList()
             val isSelected = targetSelectedMillis != null && isSameDay(nextCal.timeInMillis, targetSelectedMillis)
+            val dayReceived = paymentsByDay[key] ?: 0.0
             days.add(
                 CalendarDay(
                     dayNumber = i,
@@ -196,8 +232,9 @@ fun SalesCalendarScreen(
                     isCurrentMonth = false,
                     isToday = false,
                     isSelected = isSelected,
-                    hasSales = daySales.isNotEmpty(),
+                    hasSales = daySales.isNotEmpty() || dayReceived > 0.0,
                     totalSalesAmount = daySales.sumOf { it.totalAmount },
+                    totalAmountReceived = dayReceived,
                     totalPacketsSold = daySales.sumOf { it.packetsSold },
                     salesCount = daySales.size
                 )
@@ -212,8 +249,9 @@ fun SalesCalendarScreen(
         val currentMonthDays = calendarDays.filter { it.isCurrentMonth }
         val activeDaysCount = currentMonthDays.count { it.hasSales }
         val totalRevenue = currentMonthDays.sumOf { it.totalSalesAmount }
+        val totalReceived = currentMonthDays.sumOf { it.totalAmountReceived }
         val totalPackets = currentMonthDays.sumOf { it.totalPacketsSold }
-        Triple(totalRevenue, activeDaysCount, totalPackets)
+        MonthSalesStats(totalRevenue, activeDaysCount, totalPackets, totalReceived)
     }
 
     val monthName = remember(viewedYear, viewedMonth) {
@@ -449,63 +487,88 @@ fun SalesCalendarScreen(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceAround,
-                    verticalAlignment = Alignment.CenterVertically
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            text = "Month Total",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceAround,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = "Month Sales",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "₹${NumberFormat.getNumberInstance(Locale.US).format(monthSalesStats.totalRevenue.toInt())}",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .height(28.dp)
+                                .width(1.dp)
+                                .background(MaterialTheme.colorScheme.outlineVariant)
                         )
-                        Text(
-                            text = "₹${NumberFormat.getNumberInstance(Locale.US).format(monthSalesStats.first.toInt())}",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary
-                        )
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = "Received",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "₹${NumberFormat.getNumberInstance(Locale.US).format(monthSalesStats.totalReceived.toInt())}",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF2E7D32)
+                            )
+                        }
                     }
-                    Box(
-                        modifier = Modifier
-                            .height(30.dp)
-                            .width(1.dp)
-                            .background(MaterialTheme.colorScheme.outlineVariant)
-                    )
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            text = "Sales Days",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                    Divider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceAround,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = "Sales Days",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "${monthSalesStats.activeDays} active",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .height(24.dp)
+                                .width(1.dp)
+                                .background(MaterialTheme.colorScheme.outlineVariant)
                         )
-                        Text(
-                            text = "${monthSalesStats.second} active",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .height(30.dp)
-                            .width(1.dp)
-                            .background(MaterialTheme.colorScheme.outlineVariant)
-                    )
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            text = "Volume",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = "${monthSalesStats.third} pkts",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = "Volume",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "${monthSalesStats.totalPackets} pkts",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
                     }
                 }
             }
@@ -696,25 +759,39 @@ private fun CalendarDayCell(
                 }
             }
 
-            // Sales Amount Display
+            // Sales Amount & Amount Received Display
             if (isHighlighted && isCurrentMonth) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    val formattedAmount = formatCompactCurrency(day.totalSalesAmount)
-                    Text(
-                        text = formattedAmount,
-                        fontSize = if (formattedAmount.length > 6) 9.sp else 10.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = MaterialTheme.colorScheme.primary,
-                        textAlign = TextAlign.Center,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    if (day.totalSalesAmount > 0.0) {
+                        val formattedAmount = formatCompactCurrency(day.totalSalesAmount)
+                        Text(
+                            text = formattedAmount,
+                            fontSize = if (formattedAmount.length > 6) 8.sp else 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary,
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (day.totalAmountReceived > 0.0) {
+                        val formattedReceived = formatCompactCurrency(day.totalAmountReceived)
+                        Text(
+                            text = formattedReceived,
+                            fontSize = if (formattedReceived.length > 6) 8.sp else 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFF2E7D32),
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                     Text(
                         text = "${day.totalPacketsSold}p",
-                        fontSize = 8.sp,
+                        fontSize = 7.sp,
                         fontWeight = FontWeight.Medium,
                         color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f),
                         textAlign = TextAlign.Center,
