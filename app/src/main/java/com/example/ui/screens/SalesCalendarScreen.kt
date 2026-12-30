@@ -88,15 +88,16 @@ fun SalesCalendarScreen(
         }
     }
 
-    // Map payments received by "yyyy-MM-dd"
+    // Map payments received by "yyyy-MM-dd" using actual paymentReceivedDate when available
     val paymentsByDay = remember(sales, allInvoices) {
         val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US)
         val map = mutableMapOf<String, Double>()
         for (sale in sales) {
-            val key = sdf.format(Date(sale.entryDate))
             val returnDed = sale.packetsReturned * sale.ratePerPacket
             val paid = (sale.actualPaidAmount - returnDed).coerceAtLeast(0.0)
             if (paid > 0.0) {
+                val payDate = sale.paymentReceivedDate ?: sale.entryDate
+                val key = sdf.format(Date(payDate))
                 map[key] = (map[key] ?: 0.0) + paid
             }
         }

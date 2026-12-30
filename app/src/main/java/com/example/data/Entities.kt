@@ -72,6 +72,7 @@ data class SalesEntry(
     val totalProfit: Double, // Packets Sold * Profit Per Packet
     val status: String, // Paid, Pending, Partially Paid
     val paidAmount: Double? = null,
+    val paymentReceivedDate: Long? = null,
     val remarks: String? = null,
     val sessionId: String? = null,
     val originalPacketRate: Double? = null,
