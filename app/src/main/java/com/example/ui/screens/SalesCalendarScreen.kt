@@ -23,7 +23,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -78,7 +81,14 @@ fun SalesCalendarScreen(
     val todayMonth = remember { todayCal.get(Calendar.MONTH) }
     val todayDay = remember { todayCal.get(Calendar.DAY_OF_MONTH) }
 
-    val allInvoices by viewModel.allInvoices.collectAsStateWithLifecycle()
+    val salesPayments by viewModel.salesPayments.collectAsStateWithLifecycle()
+
+    // Theme-aware crisp green for Amount Received (readable in both dark and light mode)
+    val receivedGreen = if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) {
+        Color(0xFF66BB6A)
+    } else {
+        Color(0xFF2E7D32)
+    }
 
     // Map sales by "yyyy-MM-dd" for fast lookups
     val salesByDay = remember(sales) {
@@ -88,23 +98,38 @@ fun SalesCalendarScreen(
         }
     }
 
-    // Map payments received by "yyyy-MM-dd" using actual paymentReceivedDate when available
-    val paymentsByDay = remember(sales, allInvoices) {
+    // Map payments received by "yyyy-MM-dd":
+    // 1. Use actual SalesPayment transaction records (each partial payment appears on its exact paymentDate).
+    // 2. For legacy sales that have NO SalesPayment records yet:
+    //    - If paymentReceivedDate is explicitly recorded and paid > 0, attribute to paymentReceivedDate.
+    //    - Else if status == "Paid", attribute totalAmount (already net of returned packets) to entryDate.
+    //    - Else (Pending / Partially Paid with no recorded payment date), do NOT fabricate a date on entryDate.
+    // Note: Do NOT subtract packetsReturned * ratePerPacket here because SalesEntry.totalAmount is already
+    //       packetsSold * ratePerPacket where packetsSold = packetsGiven - packetsReturned.
+    // Note: Do NOT add PaymentInvoice.paidAmount on top because invoices are generated from SalesEntry records.
+    val paymentsByDay = remember(sales, salesPayments) {
         val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US)
         val map = mutableMapOf<String, Double>()
-        for (sale in sales) {
-            val returnDed = sale.packetsReturned * sale.ratePerPacket
-            val paid = (sale.actualPaidAmount - returnDed).coerceAtLeast(0.0)
-            if (paid > 0.0) {
-                val payDate = sale.paymentReceivedDate ?: sale.entryDate
-                val key = sdf.format(Date(payDate))
-                map[key] = (map[key] ?: 0.0) + paid
+        val sessionsWithPayments = salesPayments.map { it.sessionId }.toSet()
+
+        for (pmt in salesPayments) {
+            if (pmt.amount > 0.0) {
+                val key = sdf.format(Date(pmt.paymentDate))
+                map[key] = (map[key] ?: 0.0) + pmt.amount
             }
         }
-        for (inv in allInvoices) {
-            if (inv.paidAmount > 0.0) {
-                val key = sdf.format(Date(inv.invoiceDate))
-                map[key] = (map[key] ?: 0.0) + inv.paidAmount
+
+        for (sale in sales) {
+            val hasTrackedPayments = !sale.sessionId.isNullOrEmpty() && sale.sessionId in sessionsWithPayments
+            if (hasTrackedPayments) continue
+
+            val paid = sale.actualPaidAmount
+            if (paid > 0.0) {
+                val payDate = sale.paymentReceivedDate ?: (if (sale.status == "Paid") sale.entryDate else null)
+                if (payDate != null) {
+                    val key = sdf.format(Date(payDate))
+                    map[key] = (map[key] ?: 0.0) + paid
+                }
             }
         }
         map
@@ -118,7 +143,7 @@ fun SalesCalendarScreen(
     }
 
     // Build the grid days for the viewed month
-    val calendarDays = remember(viewedYear, viewedMonth, salesByDay, selectedDateMillis) {
+    val calendarDays = remember(viewedYear, viewedMonth, salesByDay, paymentsByDay, selectedDateMillis) {
         val days = mutableListOf<CalendarDay>()
         val targetSelectedMillis = selectedDateMillis
 
@@ -248,7 +273,7 @@ fun SalesCalendarScreen(
     // Monthly summary metrics
     val monthSalesStats = remember(calendarDays) {
         val currentMonthDays = calendarDays.filter { it.isCurrentMonth }
-        val activeDaysCount = currentMonthDays.count { it.hasSales }
+        val activeDaysCount = currentMonthDays.count { it.salesCount > 0 }
         val totalRevenue = currentMonthDays.sumOf { it.totalSalesAmount }
         val totalReceived = currentMonthDays.sumOf { it.totalAmountReceived }
         val totalPackets = currentMonthDays.sumOf { it.totalPacketsSold }
@@ -528,11 +553,11 @@ fun SalesCalendarScreen(
                                 text = "₹${NumberFormat.getNumberInstance(Locale.US).format(monthSalesStats.totalReceived.toInt())}",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
-                                color = Color(0xFF2E7D32)
+                                color = receivedGreen
                             )
                         }
                     }
-                    Divider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceAround,
@@ -627,24 +652,74 @@ fun SalesCalendarScreen(
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(7),
+                val weeks = remember(calendarDays) { calendarDays.chunked(7) }
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(8.dp)
-                        .heightIn(max = 420.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    userScrollEnabled = false
+                        .padding(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
-                    items(calendarDays) { day ->
-                        CalendarDayCell(
-                            day = day,
-                            onClick = {
-                                onDateSelected(day.dateMillis, viewedYear, viewedMonth)
+                    weeks.forEach { weekDays ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(IntrinsicSize.Min),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            weekDays.forEach { day ->
+                                CalendarDayCell(
+                                    day = day,
+                                    receivedGreen = receivedGreen,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight(),
+                                    onClick = {
+                                        onDateSelected(day.dateMillis, viewedYear, viewedMonth)
+                                    }
+                                )
                             }
-                        )
+                        }
                     }
+                }
+            }
+
+            // --- Color Legend ---
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(9.dp)
+                            .background(MaterialTheme.colorScheme.primary, CircleShape)
+                    )
+                    Text(
+                        text = "Sales Amount",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(9.dp)
+                            .background(receivedGreen, CircleShape)
+                    )
+                    Text(
+                        text = "Amount Received",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
 
@@ -682,6 +757,8 @@ fun SalesCalendarScreen(
 @Composable
 private fun CalendarDayCell(
     day: CalendarDay,
+    receivedGreen: Color,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     val isHighlighted = day.hasSales
@@ -705,15 +782,15 @@ private fun CalendarDayCell(
     }
 
     val border = when {
-        isSelected -> BorderStroke(2.5.dp, MaterialTheme.colorScheme.primary)
+        isSelected -> BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
         isToday -> BorderStroke(1.5.dp, MaterialTheme.colorScheme.secondary)
         isHighlighted -> BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f))
         else -> null
     }
 
     Surface(
-        modifier = Modifier
-            .aspectRatio(0.88f)
+        modifier = modifier
+            .heightIn(min = 64.dp)
             .clip(RoundedCornerShape(8.dp))
             .clickable(enabled = isCurrentMonth) { onClick() }
             .testTag("calendar_day_${day.dayNumber}"),
@@ -725,9 +802,9 @@ private fun CalendarDayCell(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(3.dp),
+                .padding(horizontal = 2.dp, vertical = 4.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.SpaceBetween
+            verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.Top)
         ) {
             // Day number header with today dot / selection check
             Row(
@@ -737,10 +814,15 @@ private fun CalendarDayCell(
             ) {
                 Text(
                     text = day.dayNumber.toString(),
-                    fontSize = if (isSelected) 13.sp else 12.sp,
-                    fontWeight = if (isSelected || isToday || isHighlighted) FontWeight.Bold else FontWeight.Normal,
-                    color = if (isSelected) MaterialTheme.colorScheme.primary else contentColor,
-                    textAlign = TextAlign.Center
+                    style = TextStyle(
+                        fontSize = if (isSelected) 12.sp else 11.5.sp,
+                        lineHeight = 14.sp,
+                        fontWeight = if (isSelected || isToday || isHighlighted) FontWeight.Bold else FontWeight.Normal,
+                        color = if (isSelected) MaterialTheme.colorScheme.primary else contentColor,
+                        platformStyle = PlatformTextStyle(includeFontPadding = false)
+                    ),
+                    textAlign = TextAlign.Center,
+                    maxLines = 1
                 )
                 if (isSelected) {
                     Spacer(modifier = Modifier.width(2.dp))
@@ -748,7 +830,7 @@ private fun CalendarDayCell(
                         imageVector = Icons.Default.Check,
                         contentDescription = "Selected",
                         tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(11.dp)
+                        modifier = Modifier.size(10.dp)
                     )
                 } else if (isToday && isCurrentMonth) {
                     Spacer(modifier = Modifier.width(2.dp))
@@ -760,47 +842,73 @@ private fun CalendarDayCell(
                 }
             }
 
-            // Sales Amount & Amount Received Display
+            // Sales Amount (Orange) & Amount Received (Green) Display
             if (isHighlighted && isCurrentMonth) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     if (day.totalSalesAmount > 0.0) {
                         val formattedAmount = formatCompactCurrency(day.totalSalesAmount)
+                        val saleFontSize = when {
+                            formattedAmount.length >= 7 -> 7.sp
+                            formattedAmount.length == 6 -> 8.sp
+                            else -> 8.5.sp
+                        }
                         Text(
                             text = formattedAmount,
-                            fontSize = if (formattedAmount.length > 6) 8.sp else 9.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary,
+                            style = TextStyle(
+                                fontSize = saleFontSize,
+                                lineHeight = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary,
+                                platformStyle = PlatformTextStyle(includeFontPadding = false)
+                            ),
                             textAlign = TextAlign.Center,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            softWrap = false,
+                            overflow = TextOverflow.Clip
                         )
                     }
                     if (day.totalAmountReceived > 0.0) {
                         val formattedReceived = formatCompactCurrency(day.totalAmountReceived)
+                        val recFontSize = when {
+                            formattedReceived.length >= 7 -> 7.sp
+                            formattedReceived.length == 6 -> 8.sp
+                            else -> 8.5.sp
+                        }
                         Text(
                             text = formattedReceived,
-                            fontSize = if (formattedReceived.length > 6) 8.sp else 9.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = Color(0xFF2E7D32),
+                            style = TextStyle(
+                                fontSize = recFontSize,
+                                lineHeight = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = receivedGreen,
+                                platformStyle = PlatformTextStyle(includeFontPadding = false)
+                            ),
                             textAlign = TextAlign.Center,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            softWrap = false,
+                            overflow = TextOverflow.Clip
                         )
                     }
-                    Text(
-                        text = "${day.totalPacketsSold}p",
-                        fontSize = 7.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f),
-                        textAlign = TextAlign.Center,
-                        maxLines = 1
-                    )
+                    if (day.salesCount > 0) {
+                        Text(
+                            text = "${day.totalPacketsSold}p",
+                            style = TextStyle(
+                                fontSize = 7.sp,
+                                lineHeight = 9.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f),
+                                platformStyle = PlatformTextStyle(includeFontPadding = false)
+                            ),
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                 }
-            } else {
-                Spacer(modifier = Modifier.height(14.dp))
             }
         }
     }

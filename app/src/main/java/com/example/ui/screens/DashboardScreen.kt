@@ -29,6 +29,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
@@ -120,6 +121,7 @@ fun DashboardScreen(
     val inAppNotifications by viewModel.inAppNotifications.collectAsStateWithLifecycle()
     val allRemarks by viewModel.allRemarks.collectAsStateWithLifecycle()
     val allInvoices by viewModel.allInvoices.collectAsStateWithLifecycle()
+    val allSalesPayments by viewModel.salesPayments.collectAsStateWithLifecycle()
     val todayTargets by viewModel.todaySalesTargets.collectAsStateWithLifecycle()
     val reminderCount = dueReminders.size + inAppNotifications.count { !it.isRead }
 
@@ -145,7 +147,7 @@ fun DashboardScreen(
     }
 
     // --- Statistics Calculations (Optimized and Cached) ---
-    val stats = remember(locations, shops, products, sales) {
+    val stats = remember(locations, shops, products, sales, allSalesPayments) {
         val totalLocationsVal = locations.size
         val totalShopsVal = shops.size
         val totalProductsVal = products.size
@@ -167,6 +169,73 @@ fun DashboardScreen(
             if (sale.totalAmount <= 0.0) 0.0
             else sale.totalProfit * (sale.actualPaidAmount / sale.totalAmount).coerceIn(0.0, 1.0)
         }
+
+        // Exact same "Amount Received Today" calculation as Sales Screen (when date filter = Today):
+        // Combines today's paid sales + old pending/partial balances collected today.
+        val salesBySession = sales.filter { !it.sessionId.isNullOrEmpty() }.groupBy { it.sessionId!! }
+        val sessionsWithPayments = allSalesPayments.map { it.sessionId }.toSet()
+        val todayPaymentItems = mutableListOf<TodayReceivedPaymentItem>()
+
+        for (pmt in allSalesPayments) {
+            if (pmt.amount <= 0.0) continue
+            if (todayFormat.format(Date(pmt.paymentDate)) != todayStr) continue
+
+            val sessionSales = salesBySession[pmt.sessionId] ?: continue
+            val sessionTotal = sessionSales.sumOf { it.totalAmount }
+            val sessionProdCost = sessionSales.sumOf { (it.productionCostUsed ?: 0.0) * it.packetsSold }
+            val sessionProfit = sessionTotal - sessionProdCost
+            val profitRatio = if (sessionTotal > 0.0) sessionProfit / sessionTotal else 0.0
+            val realizedProfit = pmt.amount * profitRatio
+            val realizedCost = pmt.amount - realizedProfit
+            val firstSale = sessionSales.first()
+            val productSummary = sessionSales.map { it.productName }.distinct().joinToString(", ")
+
+            todayPaymentItems.add(
+                TodayReceivedPaymentItem(
+                    shopName = firstSale.shopName,
+                    productSummary = productSummary,
+                    saleDateMillis = firstSale.entryDate,
+                    paymentDateMillis = pmt.paymentDate,
+                    saleTotalAmount = sessionTotal,
+                    receivedAmount = pmt.amount,
+                    realizedProfit = realizedProfit,
+                    realizedProductionCost = realizedCost
+                )
+            )
+        }
+
+        for (sale in sales) {
+            val hasTrackedPayments = !sale.sessionId.isNullOrEmpty() && sale.sessionId in sessionsWithPayments
+            if (hasTrackedPayments) continue
+            val paid = sale.actualPaidAmount
+            if (paid <= 0.0) continue
+            val payDate = sale.paymentReceivedDate ?: (if (sale.status == "Paid") sale.entryDate else null) ?: continue
+            if (todayFormat.format(Date(payDate)) != todayStr) continue
+
+            val prodCost = (sale.productionCostUsed ?: 0.0) * sale.packetsSold
+            val profit = sale.totalAmount - prodCost
+            val profitRatio = if (sale.totalAmount > 0.0) profit / sale.totalAmount else 0.0
+            val realizedProfit = paid * profitRatio
+            val realizedCost = paid - realizedProfit
+
+            todayPaymentItems.add(
+                TodayReceivedPaymentItem(
+                    shopName = sale.shopName,
+                    productSummary = sale.productName,
+                    saleDateMillis = sale.entryDate,
+                    paymentDateMillis = payDate,
+                    saleTotalAmount = sale.totalAmount,
+                    receivedAmount = paid,
+                    realizedProfit = realizedProfit,
+                    realizedProductionCost = realizedCost
+                )
+            )
+        }
+
+        val sortedTodayPayments = todayPaymentItems.sortedByDescending { it.paymentDateMillis }
+        val todayTotalCashReceivedVal = sortedTodayPayments.sumOf { it.receivedAmount }
+        val todayTotalCashProfitVal = sortedTodayPayments.sumOf { it.realizedProfit }
+        val todayTotalCashProdCostVal = sortedTodayPayments.sumOf { it.realizedProductionCost }
         val todayPacketsReturnedVal = todaySalesEntries.sumOf { it.packetsReturned }
         val todayReturnReductionVal = todaySalesEntries.sumOf { it.packetsReturned * it.ratePerPacket }
         val todayCustomPriceReductionVal = todaySalesEntries.sumOf { sale ->
@@ -249,7 +318,11 @@ fun DashboardScreen(
             },
             todaySoldEntries = todaySalesEntries.filter { it.packetsSold > 0 },
             todayPaidEntries = todaySalesEntries.filter { it.actualPaidAmount > 0 },
-            todayPendingEntries = todaySalesEntries.filter { it.pendingBalanceAmount > 0 }
+            todayPendingEntries = todaySalesEntries.filter { it.pendingBalanceAmount > 0 },
+            todayTotalCashReceived = todayTotalCashReceivedVal,
+            todayTotalCashProfit = todayTotalCashProfitVal,
+            todayTotalCashProdCost = todayTotalCashProdCostVal,
+            todayReceivedPaymentItems = sortedTodayPayments
         )
     }
 
@@ -270,6 +343,10 @@ fun DashboardScreen(
     val todayPendingEntries = stats.todayPendingEntries
     val todayProfit = stats.todayProfit
     val todayProfitInHand = stats.todayProfitInHand
+    val todayTotalCashReceived = stats.todayTotalCashReceived
+    val todayTotalCashProfit = stats.todayTotalCashProfit
+    val todayTotalCashProdCost = stats.todayTotalCashProdCost
+    val todayReceivedPaymentItems = stats.todayReceivedPaymentItems
     val monthlyProfit = stats.monthlyProfit
     val pendingCollections = stats.pendingCollections
     val productSales = stats.productSales
@@ -797,6 +874,7 @@ fun DashboardScreen(
                         salesCount = todaySalesCount,
                         revenue = todayRevenue,
                         collectedAmount = todayCollectedAmount,
+                        totalCashToday = todayTotalCashReceived,
                         pendingAmount = todayPendingAmount,
                         packetsReturned = todayPacketsReturned,
                         returnReduction = todayReturnReduction,
@@ -830,6 +908,7 @@ fun DashboardScreen(
                         BentoProfitCard(
                             profit = todayProfit,
                             profitInHand = todayProfitInHand,
+                            totalCashProfit = todayTotalCashProfit,
                             onClick = {
                                 viewModel.setSalesDateFilterToToday()
                                 onNavigateToTab("Sales")
@@ -1727,6 +1806,21 @@ fun DashboardScreen(
         }
 
         if (showAmountInHandDialog) {
+            val dateFmt = remember { SimpleDateFormat("dd MMM yyyy", Locale.getDefault()) }
+            val dayKeyFmt = remember { SimpleDateFormat("yyyy-MM-dd", Locale.US) }
+            val profitSharePct = if (todayTotalCashReceived > 0.0) {
+                (todayTotalCashProfit / todayTotalCashReceived) * 100.0
+            } else 0.0
+            val costSharePct = if (todayTotalCashReceived > 0.0) {
+                (todayTotalCashProdCost / todayTotalCashReceived) * 100.0
+            } else 0.0
+            val profitWeight = if (todayTotalCashReceived > 0.0) {
+                (todayTotalCashProfit / todayTotalCashReceived).toFloat().coerceIn(0f, 1f)
+            } else 0f
+            val costWeight = if (todayTotalCashReceived > 0.0) {
+                (1f - profitWeight).coerceIn(0f, 1f)
+            } else 0f
+
             AlertDialog(
                 onDismissRequest = { showAmountInHandDialog = false },
                 title = {
@@ -1737,19 +1831,20 @@ fun DashboardScreen(
                         Icon(
                             imageVector = Icons.Default.AccountBalanceWallet,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary
+                            tint = Color(0xFF4CAF50)
                         )
-                        Text("Amount in Hand Breakdown", fontWeight = FontWeight.Bold)
+                        Text("Amount in Hand & Received", fontWeight = FontWeight.Bold, fontSize = 17.sp)
                     }
                 },
                 text = {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 400.dp)
+                            .heightIn(max = 460.dp)
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
+                        // Section 1: Today's Sales Cash Summary (existing breakdown)
                         Card(
                             modifier = Modifier.fillMaxWidth(),
                             colors = CardDefaults.cardColors(
@@ -1757,32 +1852,38 @@ fun DashboardScreen(
                             )
                         ) {
                             Column(
-                                modifier = Modifier.padding(14.dp),
+                                modifier = Modifier.padding(12.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
+                                Text(
+                                    text = "Today's Sales Cash",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
-                                    Text("Today's Total Sales:", style = MaterialTheme.typography.bodyMedium)
-                                    Text("₹${"%,.2f".format(todayRevenue)}", fontWeight = FontWeight.Bold)
+                                    Text("Today's Total Sales:", style = MaterialTheme.typography.bodySmall)
+                                    Text("₹${"%,.2f".format(todayRevenue)}", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodySmall)
                                 }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
-                                    Text("Today's Pending Amount:", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
-                                    Text("-₹${"%,.2f".format(todayPendingAmount)}", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.error)
+                                    Text("Today's Pending Amount:", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                                    Text("-₹${"%,.2f".format(todayPendingAmount)}", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                                 }
-                                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                                HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
-                                    Text("Amount in Hand (Net Cash):", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                    Text("Amount in Hand (Today's Sales):", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
                                     Text(
                                         "₹${"%,.2f".format(todayCollectedAmount)}",
-                                        style = MaterialTheme.typography.titleSmall,
+                                        style = MaterialTheme.typography.bodySmall,
                                         fontWeight = FontWeight.ExtraBold,
                                         color = MaterialTheme.colorScheme.primary
                                     )
@@ -1790,7 +1891,219 @@ fun DashboardScreen(
                             }
                         }
 
+                        // Section 2: Total Cash Today (All Sources: Today's Paid + Old Pending + Partial)
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = Color(0xFF4CAF50).copy(alpha = 0.14f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "Total Cash Today (All Received)",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = "₹${"%,.2f".format(todayTotalCashReceived)}",
+                                    style = MaterialTheme.typography.headlineSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFF4CAF50)
+                                )
+                                val oldCollectedToday = (todayTotalCashReceived - todayCollectedAmount).coerceAtLeast(0.0)
+                                if (oldCollectedToday > 0.01) {
+                                    Text(
+                                        text = "Includes ₹${"%,.2f".format(oldCollectedToday)} from previous pending/partial sales",
+                                        fontSize = 10.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+
+                        // Proportional Profit vs Production Cost Split
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = Color(0xFFE8F5E9),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = "Profit",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color(0xFF2E7D32)
+                                    )
+                                    Text(
+                                        text = "₹${"%,.2f".format(todayTotalCashProfit)}",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFF1B5E20)
+                                    )
+                                    Text(
+                                        text = "${"%.1f".format(profitSharePct)}%",
+                                        fontSize = 10.sp,
+                                        color = Color(0xFF2E7D32).copy(alpha = 0.85f)
+                                    )
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = Color(0xFFFFF3E0),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = "Production Cost",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color(0xFFE65100)
+                                    )
+                                    Text(
+                                        text = "₹${"%,.2f".format(todayTotalCashProdCost)}",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFFBF360C)
+                                    )
+                                    Text(
+                                        text = "${"%.1f".format(costSharePct)}%",
+                                        fontSize = 10.sp,
+                                        color = Color(0xFFE65100).copy(alpha = 0.85f)
+                                    )
+                                }
+                            }
+                        }
+
+                        if (todayTotalCashReceived > 0.0) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(8.dp)
+                                    .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(4.dp))
+                            ) {
+                                if (profitWeight > 0f) {
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(profitWeight)
+                                            .fillMaxHeight()
+                                            .background(
+                                                Color(0xFF4CAF50),
+                                                RoundedCornerShape(
+                                                    topStart = 4.dp,
+                                                    bottomStart = 4.dp,
+                                                    topEnd = if (costWeight <= 0f) 4.dp else 0.dp,
+                                                    bottomEnd = if (costWeight <= 0f) 4.dp else 0.dp
+                                                )
+                                            )
+                                    )
+                                }
+                                if (costWeight > 0f) {
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(costWeight)
+                                            .fillMaxHeight()
+                                            .background(
+                                                Color(0xFFFB8C00),
+                                                RoundedCornerShape(
+                                                    topStart = if (profitWeight <= 0f) 4.dp else 0.dp,
+                                                    bottomStart = if (profitWeight <= 0f) 4.dp else 0.dp,
+                                                    topEnd = 4.dp,
+                                                    bottomEnd = 4.dp
+                                                )
+                                            )
+                                    )
+                                }
+                            }
+                        }
+
+                        // Today's Payment Details list (matching Sales Screen Amount Received Breakdown)
+                        if (todayReceivedPaymentItems.isNotEmpty()) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                            Text(
+                                text = "Today's Received Payments (${todayReceivedPaymentItems.size})",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            todayReceivedPaymentItems.forEach { item ->
+                                val sameDay = dayKeyFmt.format(Date(item.saleDateMillis)) == dayKeyFmt.format(Date(item.paymentDateMillis))
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = item.shopName,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            Text(
+                                                text = "₹${"%,.2f".format(item.receivedAmount)}",
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = Color(0xFF4CAF50)
+                                            )
+                                        }
+                                        Text(
+                                            text = if (sameDay) {
+                                                "${item.productSummary} • Today's Sale"
+                                            } else {
+                                                "${item.productSummary} • Sale ${dateFmt.format(Date(item.saleDateMillis))} → Paid Today"
+                                            },
+                                            fontSize = 10.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Text(
+                                                text = "Profit: ₹${"%,.2f".format(item.realizedProfit)}",
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = Color(0xFF4CAF50)
+                                            )
+                                            Text(
+                                                text = "Cost: ₹${"%,.2f".format(item.realizedProductionCost)}",
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = Color(0xFFFB8C00)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Section 3: Today's Pending Balances (existing list)
                         if (todayPendingEntries.isNotEmpty()) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                             Text(
                                 text = "Today's Pending Balances (${todayPendingEntries.size}):",
                                 style = MaterialTheme.typography.titleSmall,
@@ -2160,6 +2473,7 @@ fun BentoSalesCard(
     salesCount: Int,
     revenue: Double,
     collectedAmount: Double = revenue,
+    totalCashToday: Double = collectedAmount,
     pendingAmount: Double = 0.0,
     packetsReturned: Int,
     returnReduction: Double,
@@ -2247,6 +2561,26 @@ fun BentoSalesCard(
                                     color = Color.White.copy(alpha = 0.85f)
                                 )
                             }
+                            HorizontalDivider(
+                                color = Color.White.copy(alpha = 0.35f),
+                                modifier = Modifier
+                                    .width(105.dp)
+                                    .padding(vertical = 4.dp)
+                            )
+                            Text(
+                                text = "TOTAL CASH TODAY",
+                                fontSize = 8.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.6.sp,
+                                color = Color.White.copy(alpha = 0.9f)
+                            )
+                            Text(
+                                text = "₹${"%,.2f".format(totalCashToday)}",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = Color.White,
+                                modifier = Modifier.testTag("dashboard_total_cash_today_value")
+                            )
                         }
                     }
                 }
@@ -2406,11 +2740,17 @@ fun BentoSalesCard(
 fun BentoProfitCard(
     profit: Double,
     profitInHand: Double,
+    totalCashProfit: Double = profitInHand,
     onClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    val profitGreen = if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) {
+        Color(0xFF66BB6A)
+    } else {
+        Color(0xFF2E7D32)
+    }
     Card(
-        modifier = if (onClick != null) modifier.height(150.dp).clickable(onClick = onClick) else modifier.height(150.dp),
+        modifier = if (onClick != null) modifier.height(160.dp).clickable(onClick = onClick) else modifier.height(160.dp),
         shape = RoundedCornerShape(28.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surface
@@ -2442,7 +2782,25 @@ fun BentoProfitCard(
                     text = "Profit In Hand: ₹${"%,.2f".format(profitInHand)}",
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = Color(0xFF2E7D32)
+                    color = profitGreen
+                )
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                    modifier = Modifier.padding(vertical = 3.dp)
+                )
+                Text(
+                    text = "TOTAL CASH PROFIT",
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.6.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "₹${"%,.2f".format(totalCashProfit)}",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = profitGreen,
+                    modifier = Modifier.testTag("dashboard_total_cash_profit_value")
                 )
             }
             Icon(
@@ -2466,7 +2824,7 @@ fun BentoPendingCard(
 ) {
     Card(
         modifier = modifier
-            .height(140.dp)
+            .height(160.dp)
             .clickable(onClick = onClick),
         shape = RoundedCornerShape(28.dp),
         colors = CardDefaults.cardColors(
@@ -3732,6 +4090,17 @@ fun ProfitEngineAnalyticsCard(
     }
 }
 
+data class TodayReceivedPaymentItem(
+    val shopName: String,
+    val productSummary: String,
+    val saleDateMillis: Long,
+    val paymentDateMillis: Long,
+    val saleTotalAmount: Double,
+    val receivedAmount: Double,
+    val realizedProfit: Double,
+    val realizedProductionCost: Double
+)
+
 data class DashboardStats(
     val totalLocations: Int,
     val totalShops: Int,
@@ -3759,7 +4128,11 @@ data class DashboardStats(
     val todayCustomPriceEntries: List<SalesEntry>,
     val todaySoldEntries: List<SalesEntry>,
     val todayPaidEntries: List<SalesEntry> = emptyList(),
-    val todayPendingEntries: List<SalesEntry> = emptyList()
+    val todayPendingEntries: List<SalesEntry> = emptyList(),
+    val todayTotalCashReceived: Double = 0.0,
+    val todayTotalCashProfit: Double = 0.0,
+    val todayTotalCashProdCost: Double = 0.0,
+    val todayReceivedPaymentItems: List<TodayReceivedPaymentItem> = emptyList()
 )
 
 @Composable

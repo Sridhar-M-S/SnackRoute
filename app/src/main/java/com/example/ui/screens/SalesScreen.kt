@@ -169,11 +169,14 @@ fun SalesScreen(
 
     // Form fields
     var entryDateMillis by remember { mutableStateOf(System.currentTimeMillis()) }
+    var paymentReceivedDateMillis by remember { mutableStateOf(System.currentTimeMillis()) }
+    var isPaymentDateManuallySet by remember { mutableStateOf(false) }
     var selectedShopNumber by remember { mutableStateOf("") }
     var payStatus by remember { mutableStateOf("Paid") } // Paid, Pending, Partially Paid
     var partialPaidAmountStr by remember { mutableStateOf("") }
     var partialAmountError by remember { mutableStateOf<String?>(null) }
     var remarks by remember { mutableStateOf("") }
+    val allSalesPayments by viewModel.salesPayments.collectAsStateWithLifecycle()
     var saleItems by remember {
         val defaultProdName = products.filter { it.status == "Active" }.firstOrNull()?.productName 
             ?: products.firstOrNull()?.productName 
@@ -306,6 +309,429 @@ fun SalesScreen(
     }
     val summaryNetProfit = remember(summaryTotalSales, summaryBusinessExpenses) { summaryTotalSales - summaryBusinessExpenses }
 
+    // --- Received Amount & Proportional Profit / Production Cost Breakdown ---
+    var showReceivedBreakdownDialog by remember { mutableStateOf(false) }
+
+    val receivedBreakdownItems = remember(
+        sales, allSalesPayments, searchQuery, filterShopNumber, filterLocationNumber,
+        filterProductName, filterStatus, filterStartDate, filterEndDate,
+        filterCategory, filterSellingPrice, products
+    ) {
+        val startThreshold = filterStartDate?.let { startMillis ->
+            Calendar.getInstance().apply {
+                timeInMillis = startMillis
+                set(Calendar.HOUR_OF_DAY, 0)
+                set(Calendar.MINUTE, 0)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+            }.timeInMillis
+        }
+        val endThreshold = filterEndDate?.let { endMillis ->
+            Calendar.getInstance().apply {
+                timeInMillis = endMillis
+                set(Calendar.HOUR_OF_DAY, 23)
+                set(Calendar.MINUTE, 59)
+                set(Calendar.SECOND, 59)
+                set(Calendar.MILLISECOND, 999)
+            }.timeInMillis
+        }
+
+        fun matchesNonDateFilters(sale: SalesEntry): Boolean {
+            val matchSearch = searchQuery.isEmpty() ||
+                    sale.shopName.contains(searchQuery, ignoreCase = true) ||
+                    sale.shopNumber.contains(searchQuery, ignoreCase = true) ||
+                    sale.productName.contains(searchQuery, ignoreCase = true) ||
+                    sale.locationNumber.contains(searchQuery, ignoreCase = true)
+            val matchShop = filterShopNumber == null || sale.shopNumber == filterShopNumber
+            val matchLocation = filterLocationNumber == null || sale.locationNumber == filterLocationNumber
+            val matchProduct = filterProductName == null || sale.productName == filterProductName
+            val matchStatus = filterStatus == null || sale.status == filterStatus ||
+                    (filterStatus == "Pending & Partially Paid" && (sale.status == "Pending" || sale.status == "Partially Paid"))
+            val matchCategory = filterCategory == null || products.find { it.productName.equals(sale.productName, ignoreCase = true) }?.productCategory == filterCategory
+            val matchSellingPrice = filterSellingPrice == null || Math.abs(sale.ratePerPacket - filterSellingPrice!!) < 0.01
+            return matchSearch && matchShop && matchLocation && matchProduct && matchStatus && matchCategory && matchSellingPrice
+        }
+
+        fun matchesPaymentDate(millis: Long): Boolean {
+            return (startThreshold == null || millis >= startThreshold) &&
+                    (endThreshold == null || millis <= endThreshold)
+        }
+
+        val items = mutableListOf<ReceivedPaymentBreakdownItem>()
+        val salesBySession = sales.filter { !it.sessionId.isNullOrEmpty() }.groupBy { it.sessionId!! }
+        val sessionsWithPayments = allSalesPayments.map { it.sessionId }.toSet()
+
+        // 1. Tracked SalesPayment transactions (accurate payment date for partial & pending collections)
+        for (pmt in allSalesPayments) {
+            if (pmt.amount <= 0.0) continue
+            if (!matchesPaymentDate(pmt.paymentDate)) continue
+
+            val sessionSales = salesBySession[pmt.sessionId] ?: continue
+            val matchingSales = sessionSales.filter { matchesNonDateFilters(it) }
+            if (matchingSales.isEmpty()) continue
+
+            val sessionTotal = sessionSales.sumOf { it.totalAmount }
+            val matchingTotal = matchingSales.sumOf { it.totalAmount }
+            val matchingProdCost = matchingSales.sumOf { (it.productionCostUsed ?: 0.0) * it.packetsSold }
+            val matchingProfit = matchingTotal - matchingProdCost
+
+            // If filtering by specific product/category/price inside a multi-product session, attribute proportionally
+            val attributedReceived = if (sessionTotal > 0.0 && matchingSales.size < sessionSales.size) {
+                pmt.amount * (matchingTotal / sessionTotal)
+            } else {
+                pmt.amount
+            }
+            if (attributedReceived <= 0.0) continue
+
+            val profitRatio = if (matchingTotal > 0.0) matchingProfit / matchingTotal else 0.0
+            val realizedProfit = attributedReceived * profitRatio
+            val realizedCost = attributedReceived - realizedProfit
+            val firstSale = matchingSales.first()
+            val productSummary = matchingSales.map { it.productName }.distinct().joinToString(", ")
+
+            items.add(
+                ReceivedPaymentBreakdownItem(
+                    shopName = firstSale.shopName,
+                    productSummary = productSummary,
+                    saleDateMillis = firstSale.entryDate,
+                    paymentDateMillis = pmt.paymentDate,
+                    saleTotalAmount = matchingTotal,
+                    receivedAmount = attributedReceived,
+                    realizedProfit = realizedProfit,
+                    realizedProductionCost = realizedCost
+                )
+            )
+        }
+
+        // 2. Legacy sales with no SalesPayment rows yet
+        for (sale in sales) {
+            val hasTrackedPayments = !sale.sessionId.isNullOrEmpty() && sale.sessionId in sessionsWithPayments
+            if (hasTrackedPayments) continue
+            if (!matchesNonDateFilters(sale)) continue
+
+            val paid = sale.actualPaidAmount
+            if (paid <= 0.0) continue
+            val payDate = sale.paymentReceivedDate ?: (if (sale.status == "Paid") sale.entryDate else null) ?: continue
+            if (!matchesPaymentDate(payDate)) continue
+
+            val prodCost = (sale.productionCostUsed ?: 0.0) * sale.packetsSold
+            val profit = sale.totalAmount - prodCost
+            val profitRatio = if (sale.totalAmount > 0.0) profit / sale.totalAmount else 0.0
+            val realizedProfit = paid * profitRatio
+            val realizedCost = paid - realizedProfit
+
+            items.add(
+                ReceivedPaymentBreakdownItem(
+                    shopName = sale.shopName,
+                    productSummary = sale.productName,
+                    saleDateMillis = sale.entryDate,
+                    paymentDateMillis = payDate,
+                    saleTotalAmount = sale.totalAmount,
+                    receivedAmount = paid,
+                    realizedProfit = realizedProfit,
+                    realizedProductionCost = realizedCost
+                )
+            )
+        }
+
+        items.sortedByDescending { it.paymentDateMillis }
+    }
+
+    val summaryAmountReceived = remember(receivedBreakdownItems) { receivedBreakdownItems.sumOf { it.receivedAmount } }
+    val summaryReceivedProfit = remember(receivedBreakdownItems) { receivedBreakdownItems.sumOf { it.realizedProfit } }
+    val summaryReceivedProdCost = remember(receivedBreakdownItems) { receivedBreakdownItems.sumOf { it.realizedProductionCost } }
+
+    if (showReceivedBreakdownDialog) {
+        val dateFmt = remember { SimpleDateFormat("dd MMM yyyy", Locale.getDefault()) }
+        val dayKeyFmt = remember { SimpleDateFormat("yyyy-MM-dd", Locale.US) }
+        val filterSubtitle = when {
+            filterStartDate != null && filterEndDate != null -> {
+                if (dayKeyFmt.format(Date(filterStartDate!!)) == dayKeyFmt.format(Date(filterEndDate!!))) {
+                    "Payments received on ${dateFmt.format(Date(filterStartDate!!))}"
+                } else {
+                    "Payments received: ${dateFmt.format(Date(filterStartDate!!))} – ${dateFmt.format(Date(filterEndDate!!))}"
+                }
+            }
+            filterStartDate != null -> "Payments received from ${dateFmt.format(Date(filterStartDate!!))}"
+            filterEndDate != null -> "Payments received until ${dateFmt.format(Date(filterEndDate!!))}"
+            else -> "All recorded payments matching active filters"
+        }
+
+        val profitSharePct = if (summaryAmountReceived > 0.0) {
+            (summaryReceivedProfit / summaryAmountReceived) * 100.0
+        } else 0.0
+        val costSharePct = if (summaryAmountReceived > 0.0) {
+            (summaryReceivedProdCost / summaryAmountReceived) * 100.0
+        } else 0.0
+        val profitWeight = if (summaryAmountReceived > 0.0) {
+            (summaryReceivedProfit / summaryAmountReceived).toFloat().coerceIn(0f, 1f)
+        } else 0f
+        val costWeight = if (summaryAmountReceived > 0.0) {
+            (1f - profitWeight).coerceIn(0f, 1f)
+        } else 0f
+
+        AlertDialog(
+            onDismissRequest = { showReceivedBreakdownDialog = false },
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.AccountBalanceWallet,
+                        contentDescription = null,
+                        tint = Color(0xFF4CAF50)
+                    )
+                    Text("Amount Received Breakdown", fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                }
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = filterSubtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    // Highlight Total Received Card
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color(0xFF4CAF50).copy(alpha = 0.14f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "Total Received in Hand",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "₹${"%.2f".format(summaryAmountReceived)}",
+                                style = MaterialTheme.typography.headlineSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF4CAF50)
+                            )
+                        }
+                    }
+
+                    // Profit vs Production Cost Split Cards
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color(0xFFE8F5E9),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "Profit",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFF2E7D32)
+                                )
+                                Text(
+                                    text = "₹${"%.2f".format(summaryReceivedProfit)}",
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFF1B5E20)
+                                )
+                                Text(
+                                    text = "${"%.1f".format(profitSharePct)}%",
+                                    fontSize = 10.sp,
+                                    color = Color(0xFF2E7D32).copy(alpha = 0.85f)
+                                )
+                            }
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color(0xFFFFF3E0),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "Production Cost",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFFE65100)
+                                )
+                                Text(
+                                    text = "₹${"%.2f".format(summaryReceivedProdCost)}",
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFFBF360C)
+                                )
+                                Text(
+                                    text = "${"%.1f".format(costSharePct)}%",
+                                    fontSize = 10.sp,
+                                    color = Color(0xFFE65100).copy(alpha = 0.85f)
+                                )
+                            }
+                        }
+                    }
+
+                    // Visual Ratio Bar
+                    if (summaryAmountReceived > 0.0) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(8.dp)
+                                .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(4.dp))
+                        ) {
+                            if (profitWeight > 0f) {
+                                Box(
+                                    modifier = Modifier
+                                        .weight(profitWeight)
+                                        .fillMaxHeight()
+                                        .background(
+                                            Color(0xFF4CAF50),
+                                            RoundedCornerShape(
+                                                topStart = 4.dp,
+                                                bottomStart = 4.dp,
+                                                topEnd = if (costWeight <= 0f) 4.dp else 0.dp,
+                                                bottomEnd = if (costWeight <= 0f) 4.dp else 0.dp
+                                            )
+                                        )
+                                )
+                            }
+                            if (costWeight > 0f) {
+                                Box(
+                                    modifier = Modifier
+                                        .weight(costWeight)
+                                        .fillMaxHeight()
+                                        .background(
+                                            Color(0xFFFB8C00),
+                                            RoundedCornerShape(
+                                                topStart = if (profitWeight <= 0f) 4.dp else 0.dp,
+                                                bottomStart = if (profitWeight <= 0f) 4.dp else 0.dp,
+                                                topEnd = 4.dp,
+                                                bottomEnd = 4.dp
+                                            )
+                                        )
+                                )
+                            }
+                        }
+                        Text(
+                            text = "Proportional split: Profit + Production Cost = ₹${"%.2f".format(summaryAmountReceived)}",
+                            fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                    if (receivedBreakdownItems.isEmpty()) {
+                        Text(
+                            text = "No payments received for the selected filter.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        Text(
+                            text = "Payment Details (${receivedBreakdownItems.size})",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        receivedBreakdownItems.forEach { item ->
+                            val sameDay = dayKeyFmt.format(Date(item.saleDateMillis)) == dayKeyFmt.format(Date(item.paymentDateMillis))
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = item.shopName,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Text(
+                                            text = "₹${"%.2f".format(item.receivedAmount)}",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color(0xFF4CAF50)
+                                        )
+                                    }
+                                    Text(
+                                        text = if (sameDay) {
+                                            "${item.productSummary} • Paid ${dateFmt.format(Date(item.paymentDateMillis))}"
+                                        } else {
+                                            "${item.productSummary} • Sale ${dateFmt.format(Date(item.saleDateMillis))} → Paid ${dateFmt.format(Date(item.paymentDateMillis))}"
+                                        },
+                                        fontSize = 10.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = "Profit: ₹${"%.2f".format(item.realizedProfit)}",
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = Color(0xFF4CAF50)
+                                        )
+                                        Text(
+                                            text = "Cost: ₹${"%.2f".format(item.realizedProductionCost)}",
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = Color(0xFFFB8C00)
+                                        )
+                                    }
+                                    if (item.receivedAmount < item.saleTotalAmount - 0.01) {
+                                        Text(
+                                            text = "Out of ₹${"%.2f".format(item.saleTotalAmount)} bill",
+                                            fontSize = 9.5.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { showReceivedBreakdownDialog = false },
+                    modifier = Modifier.testTag("close_received_breakdown_button")
+                ) {
+                    Text("Close")
+                }
+            },
+            modifier = Modifier.testTag("received_breakdown_dialog")
+        )
+    }
+
     // --- Excel Import Summary Dialog ---
     val importSummary by viewModel.importSummary.collectAsStateWithLifecycle()
     val isImporting by viewModel.isImporting.collectAsStateWithLifecycle()
@@ -318,6 +744,8 @@ fun SalesScreen(
             selectedSalesForEdit = null
             isShopLocked = false
             entryDateMillis = System.currentTimeMillis()
+            paymentReceivedDateMillis = entryDateMillis
+            isPaymentDateManuallySet = false
             selectedShopNumber = ""
             val defaultProdName = products.filter { it.status == "Active" }.firstOrNull()?.productName 
                 ?: products.firstOrNull()?.productName 
@@ -356,6 +784,8 @@ fun SalesScreen(
             
             // Set form fields
             entryDateMillis = System.currentTimeMillis()
+            paymentReceivedDateMillis = entryDateMillis
+            isPaymentDateManuallySet = false
             selectedShopNumber = shopNumber
             
             val defaultProdName = products.filter { it.status == "Active" }.firstOrNull()?.productName 
@@ -544,6 +974,8 @@ fun SalesScreen(
                             selectedSalesForEdit = null
                             isShopLocked = false
                             entryDateMillis = System.currentTimeMillis()
+                            paymentReceivedDateMillis = entryDateMillis
+                            isPaymentDateManuallySet = false
                             selectedShopNumber = shops.first().shopNumber
                             
                             val defaultProdName = products.filter { it.status == "Active" }.firstOrNull()?.productName 
@@ -931,7 +1363,16 @@ fun SalesScreen(
                                         contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
                                         modifier = Modifier.weight(0.5f).testTag("summary_total_records")
                                     )
-                                    Spacer(modifier = Modifier.weight(0.5f))
+                                    SalesSummaryCard(
+                                        label = "Amount Received",
+                                        value = "₹${"%.2f".format(summaryAmountReceived)}",
+                                        subtitle = "Tap: Profit / Cost",
+                                        icon = Icons.Default.AccountBalanceWallet,
+                                        containerColor = Color(0xFFE8F5E9),
+                                        contentColor = Color(0xFF1B5E20),
+                                        modifier = Modifier.weight(0.5f).testTag("summary_amount_received"),
+                                        onClick = { showReceivedBreakdownDialog = true }
+                                    )
                                 }
                             }
                         }
@@ -1002,6 +1443,9 @@ fun SalesScreen(
                                 onEdit = {
                                     selectedSalesForEdit = sale
                                     entryDateMillis = sale.entryDate
+                                    // When editing an existing sale to record a new payment, default to TODAY
+                                    paymentReceivedDateMillis = System.currentTimeMillis()
+                                    isPaymentDateManuallySet = false
                                     selectedShopNumber = sale.shopNumber
                                     payStatus = sale.status
                                     remarks = sale.remarks ?: ""
@@ -1152,6 +1596,9 @@ fun SalesScreen(
                                             { _, y, m, d ->
                                                 calendar.set(y, m, d)
                                                 entryDateMillis = calendar.timeInMillis
+                                                if (!isEdit && !isPaymentDateManuallySet) {
+                                                    paymentReceivedDateMillis = calendar.timeInMillis
+                                                }
                                             },
                                             calendar.get(Calendar.YEAR),
                                             calendar.get(Calendar.MONTH),
@@ -1707,6 +2154,150 @@ fun SalesScreen(
                                         }
                                     }
                                 }
+
+                                // Independent Payment Received Date Picker (defaults to Today when editing a sale,
+                                // or Sale Date when creating a new sale).
+                                val currentEnteredPaid = when (payStatus) {
+                                    "Paid" -> grandTotalAmount
+                                    else -> partialPaidAmountStr.toDoubleOrNull() ?: 0.0
+                                }
+                                if (currentEnteredPaid > 0.0 || payStatus == "Paid" || payStatus == "Partially Paid") {
+                                    val payDateFmt = SimpleDateFormat("dd MMM yyyy", Locale.getDefault())
+                                    Box(modifier = Modifier.fillMaxWidth()) {
+                                        OutlinedTextField(
+                                            value = payDateFmt.format(Date(paymentReceivedDateMillis)),
+                                            onValueChange = {},
+                                            label = { Text(if (isEdit) "Payment Received Date (New Payment)" else "Payment Received Date") },
+                                            readOnly = true,
+                                            supportingText = {
+                                                Text(
+                                                    text = if (isEdit) "Defaults to today. Applies to any newly added paid amount." else "Defaults to sale date. Tap to change if paid on another day.",
+                                                    fontSize = 11.sp
+                                                )
+                                            },
+                                            trailingIcon = {
+                                                Icon(Icons.Default.CalendarToday, contentDescription = "Select Payment Received Date")
+                                            },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("payment_received_date_field")
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .matchParentSize()
+                                                .clickable {
+                                                    val cal = Calendar.getInstance().apply { timeInMillis = paymentReceivedDateMillis }
+                                                    DatePickerDialog(
+                                                        context,
+                                                        { _, y, m, d ->
+                                                            cal.set(y, m, d)
+                                                            paymentReceivedDateMillis = cal.timeInMillis
+                                                            isPaymentDateManuallySet = true
+                                                        },
+                                                        cal.get(Calendar.YEAR),
+                                                        cal.get(Calendar.MONTH),
+                                                        cal.get(Calendar.DAY_OF_MONTH)
+                                                    ).show()
+                                                }
+                                        )
+                                    }
+                                }
+
+                                // Recorded Payment History for this session (Edit mode)
+                                val editSessionId = selectedSalesForEdit?.sessionId
+                                val sessionPayments = remember(allSalesPayments, editSessionId) {
+                                    if (!editSessionId.isNullOrEmpty()) {
+                                        allSalesPayments
+                                            .filter { it.sessionId == editSessionId }
+                                            .sortedBy { it.paymentDate }
+                                    } else emptyList()
+                                }
+                                if (isEdit && sessionPayments.isNotEmpty()) {
+                                    val payHistFmt = remember { SimpleDateFormat("dd MMM yyyy", Locale.getDefault()) }
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.25f), RoundedCornerShape(8.dp))
+                                            .padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = "Recorded Payment History",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        sessionPayments.forEach { pmt ->
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = "₹${"%.2f".format(pmt.amount)}",
+                                                        fontSize = 13.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = Color(0xFF4CAF50)
+                                                    )
+                                                    Text(
+                                                        text = "Received on ${payHistFmt.format(Date(pmt.paymentDate))}",
+                                                        fontSize = 11.sp,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    IconButton(
+                                                        onClick = {
+                                                            val cal = Calendar.getInstance().apply { timeInMillis = pmt.paymentDate }
+                                                            DatePickerDialog(
+                                                                context,
+                                                                { _, y, m, d ->
+                                                                    cal.set(y, m, d)
+                                                                    viewModel.updateSalesPaymentDate(pmt, cal.timeInMillis)
+                                                                    Toast.makeText(context, "Payment date updated", Toast.LENGTH_SHORT).show()
+                                                                },
+                                                                cal.get(Calendar.YEAR),
+                                                                cal.get(Calendar.MONTH),
+                                                                cal.get(Calendar.DAY_OF_MONTH)
+                                                            ).show()
+                                                        },
+                                                        modifier = Modifier.testTag("edit_payment_date_${pmt.id}")
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Default.EditCalendar,
+                                                            contentDescription = "Edit payment date",
+                                                            tint = MaterialTheme.colorScheme.primary,
+                                                            modifier = Modifier.size(18.dp)
+                                                        )
+                                                    }
+                                                    IconButton(
+                                                        onClick = {
+                                                            viewModel.deleteSalesPayment(pmt)
+                                                            val remainingPaid = (sessionPayments.sumOf { it.amount } - pmt.amount).coerceAtLeast(0.0)
+                                                            if (remainingPaid <= 0.01) {
+                                                                payStatus = "Pending"
+                                                                partialPaidAmountStr = ""
+                                                            } else if (remainingPaid < grandTotalAmount - 0.01) {
+                                                                payStatus = "Partially Paid"
+                                                                partialPaidAmountStr = String.format(Locale.US, "%.2f", remainingPaid).trimEnd('0').trimEnd('.')
+                                                            }
+                                                            Toast.makeText(context, "Payment removed", Toast.LENGTH_SHORT).show()
+                                                        },
+                                                        modifier = Modifier.testTag("delete_payment_${pmt.id}")
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Default.DeleteOutline,
+                                                            contentDescription = "Delete payment",
+                                                            tint = MaterialTheme.colorScheme.error,
+                                                            modifier = Modifier.size(18.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1862,6 +2453,7 @@ fun SalesScreen(
                                     profitPerPacket = finalProfitPerUnit,
                                     totalProfit = finalProfitTotal,
                                     status = finalStatus,
+                                    paymentReceivedDate = if (itemPaid > 0.0) paymentReceivedDateMillis else null,
                                     paidAmount = itemPaid,
                                     remarks = remarks.trim().ifEmpty { null },
                                     sessionId = sessionId,
@@ -1880,7 +2472,12 @@ fun SalesScreen(
                             
                             val oldSessionId = selectedSalesForEdit?.sessionId
 
-                            viewModel.saveSalesSession(salesToInsert, oldSessionId, legacyIdToDelete)
+                            viewModel.saveSalesSession(
+                                salesList = salesToInsert,
+                                oldSessionId = oldSessionId,
+                                legacyIdToDelete = legacyIdToDelete,
+                                paymentDateMillis = paymentReceivedDateMillis
+                            )
                             
                             if (isEdit) {
                                 Toast.makeText(context, "Sales log updated", Toast.LENGTH_SHORT).show()
@@ -2174,7 +2771,7 @@ fun SalesCard(
                     Text(
                         text = "Paid: ₹${"%.2f".format(sale.actualPaidAmount)}",
                         fontSize = 11.sp,
-                        color = Color(0xFF2E7D32),
+                        color = Color(0xFF4CAF50),
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
@@ -2182,6 +2779,19 @@ fun SalesCard(
                         fontSize = 11.sp,
                         color = Color(0xFFE65100),
                         fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+            if (sale.paymentReceivedDate != null && sale.actualPaidAmount > 0.0) {
+                val saleDayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(sale.entryDate))
+                val payDayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(sale.paymentReceivedDate))
+                if (saleDayStr != payDayStr) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "Payment received on: ${SimpleDateFormat("dd MMM yyyy", Locale.getDefault()).format(Date(sale.paymentReceivedDate))}",
+                        fontSize = 10.sp,
+                        color = Color(0xFF4CAF50),
+                        fontWeight = FontWeight.Medium
                     )
                 }
             }
@@ -2418,6 +3028,7 @@ fun SaleItemRow(
                 DropdownMenu(
                     expanded = prodExpanded,
                     onDismissRequest = { prodExpanded = false },
+                    properties = PopupProperties(focusable = true),
                     modifier = Modifier.fillMaxWidth(0.85f)
                 ) {
                     products.forEach { p ->
@@ -2702,43 +3313,56 @@ fun SaleItemRow(
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                ExposedDropdownMenuBox(
-                    expanded = rateMenuExpanded,
-                    onExpandedChange = { rateMenuExpanded = !rateMenuExpanded }
-                ) {
-                    val selectedRateText = if (isCustomRate) {
-                        if (item.originalPacketRate != null) {
-                            val rateInt = item.originalPacketRate.toInt()
-                            val rateFormatted = if (item.originalPacketRate % 1.0 == 0.0) "$rateInt" else "${item.originalPacketRate}"
-                            "Custom Price (₹$rateFormatted Packet)"
-                        } else {
-                            "Custom Price"
-                        }
+                val selectedRateText = if (isCustomRate) {
+                    if (item.originalPacketRate != null) {
+                        val rateInt = item.originalPacketRate.toInt()
+                        val rateFormatted = if (item.originalPacketRate % 1.0 == 0.0) "$rateInt" else "${item.originalPacketRate}"
+                        "Custom Price (₹$rateFormatted Packet)"
                     } else {
-                        availablePrices.find { it.sellingPrice.toString() == item.ratePerPacketStr }?.let { "₹${it.sellingPrice}" } ?: "Select Rate"
+                        "Custom Price"
                     }
+                } else {
+                    availablePrices.find { it.sellingPrice.toString() == item.ratePerPacketStr }?.let { "₹${it.sellingPrice}" } ?: "Select Rate"
+                }
+
+                Box(modifier = Modifier.fillMaxWidth()) {
                     OutlinedTextField(
                         value = selectedRateText,
                         onValueChange = {},
                         readOnly = true,
                         label = { Text("Rate Per Packet*") },
-                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = rateMenuExpanded) },
+                        trailingIcon = {
+                            Icon(
+                                imageVector = if (rateMenuExpanded) Icons.Default.ArrowDropUp else Icons.Default.ArrowDropDown,
+                                contentDescription = if (rateMenuExpanded) "Close rate menu" else "Open rate menu"
+                            )
+                        },
                         isError = item.rateError != null,
                         supportingText = item.rateError?.let { { Text(it) } },
-                        modifier = Modifier.menuAnchor().fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("rate_per_packet_field")
                     )
-                    ExposedDropdownMenu(
+                    Box(
+                        modifier = Modifier
+                            .matchParentSize()
+                            .clickable { rateMenuExpanded = true }
+                            .testTag("rate_per_packet_click_overlay")
+                    )
+                    DropdownMenu(
                         expanded = rateMenuExpanded,
-                        onDismissRequest = { rateMenuExpanded = false }
+                        onDismissRequest = { rateMenuExpanded = false },
+                        properties = PopupProperties(focusable = true),
+                        modifier = Modifier.fillMaxWidth(0.85f)
                     ) {
                         availablePrices.forEach { price ->
                             val standardProdCost = price.sellingPrice - price.profitPerPacket
                             val dynamicCalc = if (isDynamicProfitEnabled) {
                                 val saleDateStr = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.getDefault()).format(java.util.Date(saleDate))
                                 calculations
-                                    .filter { 
-                                        (it.productPriceId == price.priceId || (Math.abs(it.sellingPriceSnapshot - price.sellingPrice) < 0.01 && !availablePrices.any { p -> p.priceId == it.productPriceId })) && 
-                                        it.calculationDate <= saleDateStr 
+                                    .filter {
+                                        (it.productPriceId == price.priceId || (Math.abs(it.sellingPriceSnapshot - price.sellingPrice) < 0.01 && !availablePrices.any { p -> p.priceId == it.productPriceId })) &&
+                                        it.calculationDate <= saleDateStr
                                     }
                                     .maxByOrNull { it.calculationDate }
                             } else null
@@ -2762,6 +3386,7 @@ fun SaleItemRow(
                             DropdownMenuItem(
                                 text = { Text("₹${price.sellingPrice}$labelSuffix") },
                                 onClick = {
+                                    rateMenuExpanded = false
                                     onItemChange(item.copy(
                                         ratePerPacketStr = price.sellingPrice.toString(),
                                         customProfitStr = String.format(Locale.US, "%.2f", profitToUse),
@@ -2771,16 +3396,17 @@ fun SaleItemRow(
                                         productionCostUsed = prodCostToUse,
                                         rateError = null
                                     ))
-                                    rateMenuExpanded = false
-                                }
+                                },
+                                modifier = Modifier.testTag("rate_option_${price.priceId}")
                             )
                         }
                         DropdownMenuItem(
                             text = { Text("Custom Price") },
                             onClick = {
-                                showCustomPriceDialog = true
                                 rateMenuExpanded = false
-                            }
+                                showCustomPriceDialog = true
+                            },
+                            modifier = Modifier.testTag("rate_option_custom")
                         )
                     }
                 }
@@ -2874,6 +3500,17 @@ fun SaleItemRow(
     }
 }
 
+private data class ReceivedPaymentBreakdownItem(
+    val shopName: String,
+    val productSummary: String,
+    val saleDateMillis: Long,
+    val paymentDateMillis: Long,
+    val saleTotalAmount: Double,
+    val receivedAmount: Double,
+    val realizedProfit: Double,
+    val realizedProductionCost: Double
+)
+
 @Composable
 private fun SalesSummaryCard(
     label: String,
@@ -2882,6 +3519,7 @@ private fun SalesSummaryCard(
     containerColor: Color,
     contentColor: Color,
     modifier: Modifier = Modifier,
+    subtitle: String? = null,
     onClick: (() -> Unit)? = null
 ) {
     Card(
@@ -2934,6 +3572,17 @@ private fun SalesSummaryCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                if (!subtitle.isNullOrEmpty()) {
+                    Text(
+                        text = subtitle,
+                        fontSize = 8.5.sp,
+                        lineHeight = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = contentColor.copy(alpha = 0.75f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
     }

@@ -158,6 +158,48 @@ interface SalesDao {
 
     @Query("SELECT * FROM sales WHERE shopNumber IN (:shopNumbers) ORDER BY entryDate DESC")
     suspend fun getSalesForShopsDirect(shopNumbers: List<String>): List<SalesEntry>
+
+    @Query("SELECT * FROM sales WHERE sessionId = :sessionId")
+    suspend fun getSalesBySessionIdDirect(sessionId: String): List<SalesEntry>
+
+    @Query("UPDATE sales SET status = :status, paidAmount = :paidAmount, paymentReceivedDate = :paymentReceivedDate WHERE id = :id")
+    suspend fun updateSalesPaymentFields(id: Int, status: String, paidAmount: Double, paymentReceivedDate: Long?)
+}
+
+@Dao
+interface SalesPaymentDao {
+    @Query("SELECT * FROM sales_payments ORDER BY paymentDate DESC, id DESC")
+    fun getAllSalesPayments(): Flow<List<SalesPayment>>
+
+    @Query("SELECT * FROM sales_payments WHERE sessionId = :sessionId ORDER BY paymentDate ASC, id ASC")
+    fun getPaymentsForSession(sessionId: String): Flow<List<SalesPayment>>
+
+    @Query("SELECT * FROM sales_payments WHERE sessionId = :sessionId ORDER BY paymentDate ASC, id ASC")
+    suspend fun getPaymentsForSessionDirect(sessionId: String): List<SalesPayment>
+
+    @Query("SELECT * FROM sales_payments ORDER BY paymentDate DESC, id DESC")
+    suspend fun getAllSalesPaymentsDirect(): List<SalesPayment>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertPayment(payment: SalesPayment): Long
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertPayments(payments: List<SalesPayment>)
+
+    @Update
+    suspend fun updatePayment(payment: SalesPayment)
+
+    @Delete
+    suspend fun deletePayment(payment: SalesPayment)
+
+    @Query("DELETE FROM sales_payments WHERE id = :id")
+    suspend fun deletePaymentById(id: Int)
+
+    @Query("DELETE FROM sales_payments WHERE sessionId = :sessionId")
+    suspend fun deletePaymentsBySessionId(sessionId: String)
+
+    @Query("DELETE FROM sales_payments")
+    suspend fun deleteAllSalesPayments()
 }
 
 @Dao

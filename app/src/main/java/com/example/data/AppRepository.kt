@@ -26,7 +26,8 @@ class AppRepository(
     private val businessExpenseDao: BusinessExpenseDao,
     private val productCostDao: ProductCostDao,
     private val salesTargetDao: SalesTargetDao = database.salesTargetDao(),
-    private val paymentInvoiceDao: PaymentInvoiceDao = database.paymentInvoiceDao()
+    private val paymentInvoiceDao: PaymentInvoiceDao = database.paymentInvoiceDao(),
+    private val salesPaymentDao: SalesPaymentDao = database.salesPaymentDao()
 ) {
     // --- Payment Invoice Queries ---
     val allInvoices: Flow<List<PaymentInvoice>> = paymentInvoiceDao.getAllInvoices()
@@ -272,6 +273,70 @@ class AppRepository(
         }
     }
 
+    // --- Sales Payment Transaction Queries ---
+    val allSalesPayments: Flow<List<SalesPayment>> = salesPaymentDao.getAllSalesPayments()
+    fun getPaymentsForSession(sessionId: String): Flow<List<SalesPayment>> = salesPaymentDao.getPaymentsForSession(sessionId)
+    suspend fun getPaymentsForSessionDirect(sessionId: String): List<SalesPayment> = salesPaymentDao.getPaymentsForSessionDirect(sessionId)
+    suspend fun getAllSalesPaymentsDirect(): List<SalesPayment> = salesPaymentDao.getAllSalesPaymentsDirect()
+    suspend fun insertSalesPayment(payment: SalesPayment): Long = salesPaymentDao.insertPayment(payment)
+    suspend fun insertSalesPayments(payments: List<SalesPayment>) = salesPaymentDao.insertPayments(payments)
+    suspend fun updateSalesPayment(payment: SalesPayment) = salesPaymentDao.updatePayment(payment)
+    suspend fun deleteSalesPayment(payment: SalesPayment) = salesPaymentDao.deletePayment(payment)
+    suspend fun deleteSalesPaymentById(id: Int) = salesPaymentDao.deletePaymentById(id)
+    suspend fun deleteSalesPaymentsBySessionId(sessionId: String) = salesPaymentDao.deletePaymentsBySessionId(sessionId)
+    suspend fun deleteAllSalesPayments() = salesPaymentDao.deleteAllSalesPayments()
+    suspend fun getSalesBySessionIdDirect(sessionId: String): List<SalesEntry> = salesDao.getSalesBySessionIdDirect(sessionId)
+
+    suspend fun saveSalesSessionWithPayments(
+        salesList: List<SalesEntry>,
+        oldSessionId: String?,
+        legacyIdToDelete: Int?,
+        newSessionId: String?,
+        replacementPayments: List<SalesPayment>?
+    ) {
+        database.withTransaction {
+            if (!oldSessionId.isNullOrEmpty()) {
+                salesDao.deleteSalesBySessionId(oldSessionId)
+            } else if (legacyIdToDelete != null && legacyIdToDelete != 0) {
+                salesDao.deleteSalesById(legacyIdToDelete)
+            }
+            salesDao.insertSalesList(salesList)
+            if (replacementPayments != null) {
+                if (!oldSessionId.isNullOrEmpty()) {
+                    salesPaymentDao.deletePaymentsBySessionId(oldSessionId)
+                }
+                if (!newSessionId.isNullOrEmpty() && newSessionId != oldSessionId) {
+                    salesPaymentDao.deletePaymentsBySessionId(newSessionId)
+                }
+                if (replacementPayments.isNotEmpty()) {
+                    salesPaymentDao.insertPayments(replacementPayments)
+                }
+            }
+        }
+    }
+
+    suspend fun syncSessionPaymentSummary(sessionId: String) {
+        database.withTransaction {
+            val sessionSales = salesDao.getSalesBySessionIdDirect(sessionId)
+            if (sessionSales.isEmpty()) return@withTransaction
+            val payments = salesPaymentDao.getPaymentsForSessionDirect(sessionId)
+            val totalPaid = payments.sumOf { it.amount }.coerceAtLeast(0.0)
+            val latestPayDate = payments.maxOfOrNull { it.paymentDate }
+            val sessionTotal = sessionSales.sumOf { it.totalAmount }
+            val newStatus = when {
+                sessionTotal > 0.0 && totalPaid >= sessionTotal - 0.01 -> "Paid"
+                totalPaid > 0.01 -> "Partially Paid"
+                else -> "Pending"
+            }
+            sessionSales.forEach { entry ->
+                val itemPaid = if (sessionTotal > 0.0) {
+                    ((entry.totalAmount / sessionTotal) * totalPaid).coerceIn(0.0, entry.totalAmount)
+                } else 0.0
+                salesDao.updateSalesPaymentFields(entry.id, newStatus, itemPaid, latestPayDate)
+            }
+        }
+    }
+
     // --- Backup and Restore Logic ---
     fun backupDatabase(context: Context): Boolean {
         return try {
@@ -413,6 +478,7 @@ class AppRepository(
             "products",
             "product_prices",
             "sales",
+            "sales_payments",
             "weekly_timetable",
             "daily_targets",
             "daily_tasks",

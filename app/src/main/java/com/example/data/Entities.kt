@@ -97,6 +97,19 @@ data class SalesEntry(
         }
 }
 
+@Entity(tableName = "sales_payments")
+data class SalesPayment(
+    @PrimaryKey(autoGenerate = true) val id: Int = 0,
+    val sessionId: String,
+    val shopNumber: String = "",
+    val amount: Double,
+    val paymentDate: Long = System.currentTimeMillis(),
+    val notes: String? = null
+) {
+    val paymentDateFormatted: String
+        get() = SimpleDateFormat("dd MMM yyyy", Locale.getDefault()).format(Date(paymentDate))
+}
+
 @Entity(tableName = "weekly_timetable")
 data class TimetableEntry(
     @PrimaryKey val dayOfWeek: String, // "Monday", "Tuesday", etc.

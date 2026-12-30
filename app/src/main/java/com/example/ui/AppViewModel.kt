@@ -2003,6 +2003,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         DynamicCostData(calcs, items, purchases, enabled)
     }
 
+    val salesPayments: StateFlow<List<com.example.data.SalesPayment>> = repository.allSalesPayments
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val sales: StateFlow<List<SalesEntry>> = combine(
         repository.allSales,
         products,
@@ -4589,6 +4592,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val xpBefore = calculateTotalXpSnapshot(salesBefore, shopsBefore, badgesBefore, _bonusXp.value)
 
             repository.deleteSales(salesEntry)
+            val sessId = salesEntry.sessionId
+            if (!sessId.isNullOrEmpty()) {
+                val remaining = salesBefore.filter { it.sessionId == sessId && it.id != salesEntry.id }
+                if (remaining.isEmpty()) {
+                    repository.deleteSalesPaymentsBySessionId(sessId)
+                } else {
+                    repository.syncSessionPaymentSummary(sessId)
+                }
+            }
             recordExportChange("Sales", "DELETE", 1, "1 sale deleted for ${salesEntry.shopNumber} - ${salesEntry.productName}")
             syncShopStartingDateOnSalesDelete(salesEntry.shopNumber)
 
@@ -4627,6 +4639,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val count = sessionSales.size.coerceAtLeast(1)
             val affectedShopNumber = sessionSales.firstOrNull()?.shopNumber
             repository.deleteSalesBySessionId(sessionId)
+            repository.deleteSalesPaymentsBySessionId(sessionId)
             recordExportChange("Sales", "DELETE", count, if (count == 1) "1 sale deleted" else "$count sales deleted")
             if (affectedShopNumber != null) {
                 syncShopStartingDateOnSalesDelete(affectedShopNumber)
@@ -4651,7 +4664,40 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun saveSalesSession(salesList: List<SalesEntry>, oldSessionId: String?, legacyIdToDelete: Int?) = viewModelScope.launch(Dispatchers.IO) {
+    fun updateSalesPaymentDate(payment: com.example.data.SalesPayment, newPaymentDateMillis: Long) = viewModelScope.launch(Dispatchers.IO) {
+        try {
+            repository.updateSalesPayment(payment.copy(paymentDate = newPaymentDateMillis))
+            repository.syncSessionPaymentSummary(payment.sessionId)
+        } catch (e: Exception) {
+            triggerError(
+                module = "Sales Master",
+                operation = "Update Payment Date",
+                exception = e,
+                possibleReason = "Unable to update payment received date."
+            )
+        }
+    }
+
+    fun deleteSalesPayment(payment: com.example.data.SalesPayment) = viewModelScope.launch(Dispatchers.IO) {
+        try {
+            repository.deleteSalesPayment(payment)
+            repository.syncSessionPaymentSummary(payment.sessionId)
+        } catch (e: Exception) {
+            triggerError(
+                module = "Sales Master",
+                operation = "Delete Payment",
+                exception = e,
+                possibleReason = "Unable to delete payment record."
+            )
+        }
+    }
+
+    fun saveSalesSession(
+        salesList: List<SalesEntry>,
+        oldSessionId: String?,
+        legacyIdToDelete: Int?,
+        paymentDateMillis: Long? = null
+    ) = viewModelScope.launch(Dispatchers.IO) {
         try {
             val isEdit = !oldSessionId.isNullOrEmpty() || (legacyIdToDelete != null && legacyIdToDelete != 0)
             val salesBefore = repository.allSales.first()
@@ -4663,8 +4709,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } else emptyList()
 
+            val newSessionId = salesList.firstOrNull()?.sessionId
+            val existingPayments = when {
+                !oldSessionId.isNullOrEmpty() -> repository.getPaymentsForSessionDirect(oldSessionId)
+                !newSessionId.isNullOrEmpty() -> repository.getPaymentsForSessionDirect(newSessionId)
+                else -> emptyList()
+            }
+
+            val newTotalPaid = salesList.sumOf { it.actualPaidAmount }.coerceAtLeast(0.0)
+            val shopNo = salesList.firstOrNull()?.shopNumber ?: ""
+            val entryDateForNew = salesList.firstOrNull()?.entryDate ?: System.currentTimeMillis()
+            val needsLegacyPaymentRecord = isEdit && existingPayments.isEmpty() && newTotalPaid > 0.01
+
             var isChanged = true
-            if (isEdit) {
+            if (isEdit && !needsLegacyPaymentRecord) {
                 isChanged = !salesListEquals(oldSalesOfSession, salesList)
             }
 
@@ -4677,10 +4735,132 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val badgesBefore = repository.unlockedBadges.first()
             val xpBefore = calculateTotalXpSnapshot(salesBefore, shopsBefore, badgesBefore, _bonusXp.value)
 
-            repository.saveSalesSession(salesList, oldSessionId, legacyIdToDelete)
+            // Build updated SalesPayment transaction list cleanly so multiple partial payments
+            // keep their independent dates and never overwrite or double-count each other.
+            val replacementPayments: List<com.example.data.SalesPayment>? = if (!newSessionId.isNullOrEmpty()) {
+                when {
+                    newTotalPaid <= 0.01 -> emptyList()
+                    !isEdit -> {
+                        val payDate = paymentDateMillis ?: entryDateForNew
+                        listOf(
+                            com.example.data.SalesPayment(
+                                sessionId = newSessionId,
+                                shopNumber = shopNo,
+                                amount = newTotalPaid,
+                                paymentDate = payDate
+                            )
+                        )
+                    }
+                    existingPayments.isEmpty() -> {
+                        val oldPaid = oldSalesOfSession.sumOf { it.actualPaidAmount }.coerceAtLeast(0.0)
+                        val oldStatus = oldSalesOfSession.firstOrNull()?.status ?: "Pending"
+                        val oldPayDate = oldSalesOfSession.firstOrNull()?.paymentReceivedDate
+                        val oldEntryDate = oldSalesOfSession.firstOrNull()?.entryDate ?: entryDateForNew
+                        val defaultNowDate = paymentDateMillis ?: System.currentTimeMillis()
+
+                        when {
+                            oldPayDate == null && oldStatus != "Paid" -> {
+                                // Legacy Pending or Partially Paid sale with no payment date yet:
+                                // record payment on the selected payment date (defaults to Today).
+                                listOf(
+                                    com.example.data.SalesPayment(
+                                        sessionId = newSessionId,
+                                        shopNumber = shopNo,
+                                        amount = newTotalPaid,
+                                        paymentDate = defaultNowDate
+                                    )
+                                )
+                            }
+                            newTotalPaid > oldPaid + 0.01 -> {
+                                val list = mutableListOf<com.example.data.SalesPayment>()
+                                if (oldPaid > 0.01) {
+                                    list.add(
+                                        com.example.data.SalesPayment(
+                                            sessionId = newSessionId,
+                                            shopNumber = shopNo,
+                                            amount = oldPaid,
+                                            paymentDate = oldPayDate ?: oldEntryDate
+                                        )
+                                    )
+                                }
+                                list.add(
+                                    com.example.data.SalesPayment(
+                                        sessionId = newSessionId,
+                                        shopNumber = shopNo,
+                                        amount = newTotalPaid - oldPaid,
+                                        paymentDate = defaultNowDate
+                                    )
+                                )
+                                list
+                            }
+                            else -> {
+                                listOf(
+                                    com.example.data.SalesPayment(
+                                        sessionId = newSessionId,
+                                        shopNumber = shopNo,
+                                        amount = newTotalPaid,
+                                        paymentDate = oldPayDate ?: oldEntryDate
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    else -> {
+                        val normalized = existingPayments.map {
+                            it.copy(id = 0, sessionId = newSessionId, shopNumber = shopNo)
+                        }.toMutableList()
+                        val existingSum = normalized.sumOf { it.amount }
+                        val diff = newTotalPaid - existingSum
+                        if (diff > 0.01) {
+                            normalized.add(
+                                com.example.data.SalesPayment(
+                                    sessionId = newSessionId,
+                                    shopNumber = shopNo,
+                                    amount = diff,
+                                    paymentDate = paymentDateMillis ?: System.currentTimeMillis()
+                                )
+                            )
+                            normalized
+                        } else if (diff < -0.01) {
+                            var toReduce = -diff
+                            val sortedDesc = normalized.sortedWith(
+                                compareByDescending<com.example.data.SalesPayment> { it.paymentDate }
+                            ).toMutableList()
+                            val kept = mutableListOf<com.example.data.SalesPayment>()
+                            for (p in sortedDesc) {
+                                if (toReduce <= 0.01) {
+                                    kept.add(p)
+                                } else if (p.amount <= toReduce + 0.01) {
+                                    toReduce -= p.amount
+                                } else {
+                                    kept.add(p.copy(amount = p.amount - toReduce))
+                                    toReduce = 0.0
+                                }
+                            }
+                            kept.sortedBy { it.paymentDate }
+                        } else {
+                            normalized
+                        }
+                    }
+                }
+            } else null
+
+            val latestPaymentDate = replacementPayments?.maxOfOrNull { it.paymentDate }
+            val salesToPersist = if (replacementPayments != null) {
+                salesList.map { it.copy(paymentReceivedDate = latestPaymentDate) }
+            } else {
+                salesList
+            }
+
+            repository.saveSalesSessionWithPayments(
+                salesList = salesToPersist,
+                oldSessionId = oldSessionId,
+                legacyIdToDelete = legacyIdToDelete,
+                newSessionId = newSessionId,
+                replacementPayments = replacementPayments
+            )
             
             val count = salesList.size
-            val shopNo = salesList.firstOrNull()?.shopNumber ?: ""
             val shopNm = salesList.firstOrNull()?.shopName ?: ""
             val changeType = if (isEdit) "UPDATE" else "ADD"
             val headline = if (isEdit) {
@@ -4738,6 +4918,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val xpBefore = calculateTotalXpSnapshot(salesBefore, shopsBefore, badgesBefore)
 
             repository.deleteAllSales()
+            repository.deleteAllSalesPayments()
             recordExportChange("Sales", "DELETE", 1, "All sales records deleted")
 
             val salesAfter = repository.allSales.first()
@@ -4954,6 +5135,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 e1.status != e2.status ||
                 Math.abs((e1.paidAmount ?: 0.0) - (e2.paidAmount ?: 0.0)) > 0.001 ||
                 (e1.paidAmount == null) != (e2.paidAmount == null) ||
+                e1.paymentReceivedDate != e2.paymentReceivedDate ||
                 e1.remarks != e2.remarks ||
                 e1.shopNumber != e2.shopNumber ||
                 e1.locationNumber != e2.locationNumber ||
