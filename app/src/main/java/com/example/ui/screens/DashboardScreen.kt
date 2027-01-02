@@ -909,7 +909,9 @@ fun DashboardScreen(
 
                     // Row 2: Today's Profit & Pending Collections (2 Columns)
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Min),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         BentoProfitCard(
@@ -920,7 +922,9 @@ fun DashboardScreen(
                                 viewModel.setSalesDateFilterToToday()
                                 onNavigateToTab("Sales")
                             },
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
                         )
                         BentoPendingCard(
                             pending = pendingCollections,
@@ -929,7 +933,9 @@ fun DashboardScreen(
                                 viewModel.setPendingSalesFilter()
                                 onNavigateToTab("Sales")
                             },
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
                         )
                     }
 
@@ -2763,7 +2769,7 @@ fun BentoProfitCard(
         Color(0xFF2E7D32)
     }
     Card(
-        modifier = if (onClick != null) modifier.height(160.dp).clickable(onClick = onClick) else modifier.height(160.dp),
+        modifier = if (onClick != null) modifier.heightIn(min = 168.dp).clickable(onClick = onClick) else modifier.heightIn(min = 168.dp),
         shape = RoundedCornerShape(28.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surface
@@ -2773,49 +2779,8 @@ fun BentoProfitCard(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(16.dp)
+                .padding(horizontal = 16.dp, vertical = 14.dp)
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = "TODAY'S PROFIT",
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = "₹${"%,.2f".format(profit)}",
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = "Profit In Hand: ₹${"%,.2f".format(profitInHand)}",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = profitGreen
-                )
-                HorizontalDivider(
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                    modifier = Modifier.padding(vertical = 3.dp)
-                )
-                Text(
-                    text = "TOTAL CASH PROFIT",
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.6.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    text = "₹${"%,.2f".format(totalCashProfit)}",
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = profitGreen,
-                    modifier = Modifier.testTag("dashboard_total_cash_profit_value")
-                )
-            }
             Icon(
                 imageVector = Icons.Default.CurrencyRupee,
                 contentDescription = null,
@@ -2824,6 +2789,53 @@ fun BentoProfitCard(
                     .size(64.dp)
                     .align(Alignment.BottomEnd)
             )
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = "TODAY'S PROFIT",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.sp,
+                    lineHeight = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "₹${"%,.2f".format(profit)}",
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    lineHeight = 24.sp,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = "Profit In Hand: ₹${"%,.2f".format(profitInHand)}",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    lineHeight = 14.sp,
+                    color = profitGreen
+                )
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                    modifier = Modifier.padding(vertical = 4.dp)
+                )
+                Text(
+                    text = "TOTAL CASH PROFIT",
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.6.sp,
+                    lineHeight = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "₹${"%,.2f".format(totalCashProfit)}",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    lineHeight = 19.sp,
+                    color = profitGreen,
+                    modifier = Modifier.testTag("dashboard_total_cash_profit_value")
+                )
+            }
         }
     }
 }
@@ -2837,7 +2849,7 @@ fun BentoPendingCard(
 ) {
     Card(
         modifier = modifier
-            .height(160.dp)
+            .heightIn(min = 168.dp)
             .clickable(onClick = onClick),
         shape = RoundedCornerShape(28.dp),
         colors = CardDefaults.cardColors(
