@@ -9,6 +9,7 @@ import com.example.data.LocationMaster
 import com.example.data.ProductMaster
 import com.example.data.ProductPrice
 import com.example.data.SalesEntry
+import com.example.data.SalesPayment
 import com.example.data.ShopMaster
 import com.example.data.ShopRemark
 import com.example.data.RemarkHistoryItem
@@ -88,7 +89,8 @@ object Exporter {
         val isDynamicProfitEnabledSetting: Boolean? = null,
         val errorRows: List<List<String>> = emptyList(),
         val remarks: String? = null,
-        val parsedRemarks: List<ShopRemark> = emptyList()
+        val parsedRemarks: List<ShopRemark> = emptyList(),
+        val parsedSalesPayments: List<SalesPayment> = emptyList()
     )
 
     fun shareFile(context: Context, file: File, title: String) {
@@ -435,7 +437,11 @@ object Exporter {
         }
     }
 
-    fun exportSales(context: Context, salesList: List<SalesEntry>) {
+    fun exportSales(
+        context: Context,
+        salesList: List<SalesEntry>,
+        salesPayments: List<SalesPayment> = emptyList()
+    ) {
         val fileName = "Sales_Export_${System.currentTimeMillis()}.xlsx"
         val file = File(context.cacheDir, fileName)
 
@@ -460,7 +466,8 @@ object Exporter {
                 "Date", "Shop Number", "Shop Name", "Location Number", "Product Name",
                 "Packets Given", "Packets Returned", "Packets Sold", "Rate", "Total Amount",
                 "Profit Per Packet", "Total Profit", "Status", "Paid Amount", "Balance Amount", "Remarks",
-                "Original Packet Rate", "Custom Selling Price", "Production Cost Used", "Session ID", "Entry Timestamp"
+                "Original Packet Rate", "Custom Selling Price", "Production Cost Used", "Session ID", "Entry Timestamp",
+                "Payment Received Date", "Payment Received Timestamp"
             )
             val headerRow = sheet.createRow(0)
             for (i in headers.indices) {
@@ -469,6 +476,7 @@ object Exporter {
                 cell.cellStyle = headerStyle
             }
             
+            val dateFmt = SimpleDateFormat("dd MMM yyyy", Locale.getDefault())
             // Data
             var rowIdx = 1
             for (sales in salesList) {
@@ -504,6 +512,14 @@ object Exporter {
                 }
                 row.createCell(19).setCellValue(sales.sessionId ?: "")
                 row.createCell(20).setCellValue(sales.entryDate.toDouble())
+                val payRecDate = sales.paymentReceivedDate
+                if (payRecDate != null && payRecDate > 0L) {
+                    row.createCell(21).setCellValue(dateFmt.format(Date(payRecDate)))
+                    row.createCell(22).setCellValue(payRecDate.toDouble())
+                } else {
+                    row.createCell(21).setCellValue("")
+                    row.createCell(22).setCellValue("")
+                }
             }
             
             // Set fixed column widths
@@ -528,6 +544,18 @@ object Exporter {
             sheet.setColumnWidth(18, 5000) // Production Cost Used
             sheet.setColumnWidth(19, 5000) // Session ID
             sheet.setColumnWidth(20, 5000) // Entry Timestamp
+            sheet.setColumnWidth(21, 5500) // Payment Received Date
+            sheet.setColumnWidth(22, 6000) // Payment Received Timestamp
+
+            // Second sheet: full Sales Payments transaction history matching exported sales
+            val exportedSessions = salesList.mapNotNull { it.sessionId?.takeIf { s -> s.isNotEmpty() } }.toSet()
+            val matchingPayments = salesPayments
+                .filter { it.sessionId in exportedSessions }
+                .sortedWith(compareBy({ it.sessionId }, { it.paymentDate }, { it.id }))
+            if (matchingPayments.isNotEmpty()) {
+                val paymentsSheet = workbook.createSheet("Sales Payments")
+                writeSalesPaymentsSheet(paymentsSheet, headerStyle, matchingPayments)
+            }
             
             FileOutputStream(file).use { out ->
                 workbook.write(out)
@@ -1580,6 +1608,7 @@ object Exporter {
         existingSales: List<SalesEntry>
     ): ImportSummary {
         val successSales = mutableListOf<SalesEntry>()
+        val successSalesPayments = mutableListOf<SalesPayment>()
         val errorRows = mutableListOf<List<String>>()
         
         var totalRows = 0
@@ -1628,6 +1657,8 @@ object Exporter {
             val productionCostUsedIdx = headerMap["production cost used"] ?: headerMap["productioncostused"]
             val sessionIdIdx = headerMap["session id"] ?: headerMap["sessionid"] ?: headerMap["session"]
             val entryTimestampIdx = headerMap["entry timestamp"] ?: headerMap["entrytimestamp"] ?: headerMap["timestamp"]
+            val paymentReceivedDateIdx = headerMap["payment received date"] ?: headerMap["paymentreceiveddate"] ?: headerMap["payment date"] ?: headerMap["received date"]
+            val paymentReceivedTimestampIdx = headerMap["payment received timestamp"] ?: headerMap["paymentreceivedtimestamp"] ?: headerMap["payment timestamp"]
             
             if (shopNoIdx == null || productTypeIdx == null || packetsGivenIdx == null || rateIdx == null) {
                 throw Exception("Missing required column headers: Shop No, Product Type, Packets Given, and Rate per Packet are required.")
@@ -1660,6 +1691,9 @@ object Exporter {
                 val sessionId = if (sessionIdIdx != null) getCellValueAsString(row, sessionIdIdx)?.trim()?.ifEmpty { null } else null
                 val entryTimestampStr = if (entryTimestampIdx != null) getCellValueAsString(row, entryTimestampIdx)?.trim() ?: "" else ""
                 val parsedTimestamp = entryTimestampStr.toDoubleOrNull()?.toLong() ?: entryTimestampStr.toLongOrNull()
+                val paymentReceivedTimestampStr = if (paymentReceivedTimestampIdx != null) getCellValueAsString(row, paymentReceivedTimestampIdx)?.trim() ?: "" else ""
+                val parsedPaymentReceivedTs = (paymentReceivedTimestampStr.toDoubleOrNull()?.toLong() ?: paymentReceivedTimestampStr.toLongOrNull())?.takeIf { it > 0L }
+                val parsedPaymentReceivedDate = parsedPaymentReceivedTs ?: if (paymentReceivedDateIdx != null) parseStartingDate(row, paymentReceivedDateIdx) else null
                 
                 val originalPacketRate = originalPacketRateStr.toDoubleOrNull()
                 val customSellingPrice = customSellingPriceStr.toDoubleOrNull()
@@ -1853,6 +1887,7 @@ object Exporter {
                     totalProfit = totalProfit ?: 0.0,
                     status = effectiveStatus,
                     paidAmount = effectivePaidAmount,
+                    paymentReceivedDate = parsedPaymentReceivedDate,
                     remarks = remarksStr.ifEmpty { null },
                     sessionId = sessionId,
                     originalPacketRate = originalPacketRate,
@@ -1864,6 +1899,15 @@ object Exporter {
                 successfullyImported++
             }
             
+            // Optional second sheet: Sales Payments transaction history
+            val paymentsSheet = getSheetIgnoreCaseAnyOf(
+                workbook,
+                listOf("Sales Payments", "Sales_Payments", "SalesPayments", "Payment History")
+            )
+            if (paymentsSheet != null) {
+                successSalesPayments.addAll(importSalesPayments(workbook, paymentsSheet))
+            }
+
             workbook.close()
         } catch (e: Exception) {
             e.printStackTrace()
@@ -1904,6 +1948,7 @@ object Exporter {
             failedRowsCount = failedRowsCount,
             errorReportFile = errorFile,
             parsedSales = successSales,
+            parsedSalesPayments = successSalesPayments,
             errorRows = errorRows
         )
     }
@@ -2908,7 +2953,8 @@ object Exporter {
         productCostCalculations: List<com.example.data.ProductCostCalculation> = emptyList(),
         timetableEntries: List<com.example.data.TimetableEntry> = emptyList(),
         salesTargets: List<com.example.data.SalesTargetItem> = emptyList(),
-        paymentInvoices: List<com.example.data.PaymentInvoice> = emptyList()
+        paymentInvoices: List<com.example.data.PaymentInvoice> = emptyList(),
+        salesPayments: List<SalesPayment> = emptyList()
     ): Boolean {
         val fileName = "Unified_Backup_${System.currentTimeMillis()}.xlsx"
         val file = File(context.cacheDir, fileName)
@@ -3020,7 +3066,8 @@ object Exporter {
                 "Date", "Shop Number", "Shop Name", "Location Number", "Product Name",
                 "Packets Given", "Packets Returned", "Packets Sold", "Rate", "Total Amount",
                 "Profit Per Packet", "Total Profit", "Status", "Paid Amount", "Balance Amount", "Remarks",
-                "Original Packet Rate", "Custom Selling Price", "Production Cost Used", "Session ID", "Entry Timestamp"
+                "Original Packet Rate", "Custom Selling Price", "Production Cost Used", "Session ID", "Entry Timestamp",
+                "Payment Received Date", "Payment Received Timestamp"
             )
             val salesHeaderRow = salesSheet.createRow(0)
             for (i in salesHeaders.indices) {
@@ -3028,6 +3075,7 @@ object Exporter {
                 cell.setCellValue(salesHeaders[i])
                 cell.cellStyle = headerStyle
             }
+            val payDateFmt = SimpleDateFormat("dd MMM yyyy", Locale.getDefault())
             rowIdx = 1
             for (sales in salesList) {
                 val row = salesSheet.createRow(rowIdx++)
@@ -3060,10 +3108,26 @@ object Exporter {
                 }
                 row.createCell(19).setCellValue(sales.sessionId ?: "")
                 row.createCell(20).setCellValue(sales.entryDate.toDouble())
+                val payRecDate = sales.paymentReceivedDate
+                if (payRecDate != null && payRecDate > 0L) {
+                    row.createCell(21).setCellValue(payDateFmt.format(Date(payRecDate)))
+                    row.createCell(22).setCellValue(payRecDate.toDouble())
+                } else {
+                    row.createCell(21).setCellValue("")
+                    row.createCell(22).setCellValue("")
+                }
             }
             for (i in salesHeaders.indices) {
                 salesSheet.setColumnWidth(i, 5000)
             }
+
+            // --- 4b. Sales Payments Sheet ---
+            val salesPaymentsSheet = workbook.createSheet("Sales Payments")
+            writeSalesPaymentsSheet(
+                salesPaymentsSheet,
+                headerStyle,
+                salesPayments.sortedWith(compareBy({ it.sessionId }, { it.paymentDate }, { it.id }))
+            )
 
             // --- 5. Expenses Sheet ---
             val expensesSheet = workbook.createSheet("Expenses")
@@ -3924,6 +3988,89 @@ object Exporter {
                         balanceAmount = balanceAmount,
                         status = status,
                         notes = if (notes.isNullOrEmpty()) null else notes
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        return list
+    }
+
+    private fun writeSalesPaymentsSheet(
+        sheet: Sheet,
+        headerStyle: CellStyle,
+        payments: List<SalesPayment>
+    ) {
+        val headers = listOf(
+            "Session ID", "Shop Number", "Amount", "Payment Date", "Payment Timestamp", "Notes"
+        )
+        val headerRow = sheet.createRow(0)
+        for (i in headers.indices) {
+            val cell = headerRow.createCell(i)
+            cell.setCellValue(headers[i])
+            cell.cellStyle = headerStyle
+        }
+        val dateFmt = SimpleDateFormat("dd MMM yyyy", Locale.getDefault())
+        var rowIdx = 1
+        for (pmt in payments) {
+            val row = sheet.createRow(rowIdx++)
+            row.createCell(0).setCellValue(pmt.sessionId)
+            row.createCell(1).setCellValue(pmt.shopNumber)
+            row.createCell(2).setCellValue(safeDouble(pmt.amount))
+            row.createCell(3).setCellValue(dateFmt.format(Date(pmt.paymentDate)))
+            row.createCell(4).setCellValue(pmt.paymentDate.toDouble())
+            row.createCell(5).setCellValue(pmt.notes ?: "")
+        }
+        sheet.setColumnWidth(0, 5500)
+        sheet.setColumnWidth(1, 4500)
+        sheet.setColumnWidth(2, 4000)
+        sheet.setColumnWidth(3, 5000)
+        sheet.setColumnWidth(4, 6000)
+        sheet.setColumnWidth(5, 7000)
+    }
+
+    fun importSalesPayments(workbook: Workbook, sheet: Sheet): List<SalesPayment> {
+        val list = mutableListOf<SalesPayment>()
+        try {
+            val headerRow = sheet.getRow(0) ?: return emptyList()
+            val headerMap = mutableMapOf<String, Int>()
+            for (c in 0 until headerRow.lastCellNum.toInt()) {
+                val cell = headerRow.getCell(c)
+                val headerVal = cell?.stringCellValue?.trim()
+                if (!headerVal.isNullOrEmpty()) {
+                    headerMap[headerVal.lowercase(Locale.getDefault())] = c
+                }
+            }
+            val sessionIdIdx = headerMap["session id"] ?: headerMap["sessionid"] ?: headerMap["session"] ?: 0
+            val shopNumIdx = headerMap["shop number"] ?: headerMap["shopnumber"] ?: headerMap["shop no"] ?: 1
+            val amountIdx = headerMap["amount"] ?: headerMap["paid amount"] ?: headerMap["payment amount"] ?: 2
+            val dateIdx = headerMap["payment date"] ?: headerMap["paymentdate"] ?: headerMap["date"] ?: headerMap["received date"]
+            val timestampIdx = headerMap["payment timestamp"] ?: headerMap["paymenttimestamp"] ?: headerMap["timestamp"]
+            val notesIdx = headerMap["notes"] ?: headerMap["remarks"]
+
+            for (r in 1..sheet.lastRowNum) {
+                val row = sheet.getRow(r) ?: continue
+                if (isRowEmpty(row)) continue
+                val sessionId = getCellValueAsString(row, sessionIdIdx)?.trim() ?: ""
+                val amount = getCellValueAsString(row, amountIdx)?.trim()?.toDoubleOrNull() ?: 0.0
+                if (sessionId.isEmpty() || amount <= 0.0) continue
+
+                val shopNumber = getCellValueAsString(row, shopNumIdx)?.trim() ?: ""
+                val tsVal = timestampIdx?.let {
+                    val s = getCellValueAsString(row, it)?.trim() ?: ""
+                    (s.toDoubleOrNull()?.toLong() ?: s.toLongOrNull())?.takeIf { v -> v > 0L }
+                }
+                val payDate = tsVal ?: dateIdx?.let { parseStartingDate(row, it) } ?: continue
+                val notes = notesIdx?.let { getCellValueAsString(row, it)?.trim()?.ifEmpty { null } }
+
+                list.add(
+                    SalesPayment(
+                        sessionId = sessionId,
+                        shopNumber = shopNumber,
+                        amount = amount,
+                        paymentDate = payDate,
+                        notes = notes
                     )
                 )
             }

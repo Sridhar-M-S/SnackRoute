@@ -337,6 +337,87 @@ class AppRepository(
         }
     }
 
+    /**
+     * One-time / idempotent backfill for legacy Paid and Partially Paid sales that do not yet
+     * have SalesPayment transaction records (or paymentReceivedDate). Uses each sale's own
+     * entryDate as the payment received date so old records never default to today's date,
+     * and future partial/remaining payments only count the newly paid delta on today's date.
+     */
+    suspend fun backfillLegacySalesPayments(): Int = database.withTransaction {
+        val allSales = salesDao.getAllSalesDirect()
+        if (allSales.isEmpty()) return@withTransaction 0
+
+        val existingPayments = salesPaymentDao.getAllSalesPaymentsDirect()
+        val paymentsBySession = existingPayments.groupBy { it.sessionId }.toMutableMap()
+        val paymentsToInsert = mutableListOf<SalesPayment>()
+        val salesToUpdate = mutableListOf<SalesEntry>()
+
+        // 1. Legacy rows without sessionId
+        val withoutSession = allSales.filter { it.sessionId.isNullOrEmpty() }
+        for (sale in withoutSession) {
+            val paid = sale.actualPaidAmount
+            if (paid > 0.01) {
+                val sid = "LEGACY_${sale.id}"
+                val payDate = sale.paymentReceivedDate ?: sale.entryDate
+                if (!paymentsBySession.containsKey(sid)) {
+                    val pmt = SalesPayment(
+                        sessionId = sid,
+                        shopNumber = sale.shopNumber,
+                        amount = paid,
+                        paymentDate = payDate
+                    )
+                    paymentsToInsert.add(pmt)
+                    paymentsBySession[sid] = listOf(pmt)
+                }
+                if (sale.sessionId != sid || sale.paymentReceivedDate != payDate) {
+                    salesToUpdate.add(sale.copy(sessionId = sid, paymentReceivedDate = payDate))
+                }
+            }
+        }
+
+        // 2. Rows grouped by sessionId
+        val bySession = allSales.filter { !it.sessionId.isNullOrEmpty() }.groupBy { it.sessionId!! }
+        for ((sid, sessionSales) in bySession) {
+            val existingForSession = paymentsBySession[sid]
+            if (!existingForSession.isNullOrEmpty()) {
+                val latestPayDate = existingForSession.maxOf { it.paymentDate }
+                sessionSales.forEach { entry ->
+                    if (entry.paymentReceivedDate == null) {
+                        salesToUpdate.add(entry.copy(paymentReceivedDate = latestPayDate))
+                    }
+                }
+            } else {
+                val sessionPaid = sessionSales.sumOf { it.actualPaidAmount }.coerceAtLeast(0.0)
+                if (sessionPaid > 0.01) {
+                    val payDate = sessionSales.mapNotNull { it.paymentReceivedDate }.maxOrNull()
+                        ?: sessionSales.minOf { it.entryDate }
+                    val first = sessionSales.first()
+                    paymentsToInsert.add(
+                        SalesPayment(
+                            sessionId = sid,
+                            shopNumber = first.shopNumber,
+                            amount = sessionPaid,
+                            paymentDate = payDate
+                        )
+                    )
+                    sessionSales.forEach { entry ->
+                        if (entry.paymentReceivedDate == null) {
+                            salesToUpdate.add(entry.copy(paymentReceivedDate = payDate))
+                        }
+                    }
+                }
+            }
+        }
+
+        if (paymentsToInsert.isNotEmpty()) {
+            salesPaymentDao.insertPayments(paymentsToInsert)
+        }
+        if (salesToUpdate.isNotEmpty()) {
+            salesDao.updateSalesList(salesToUpdate)
+        }
+        paymentsToInsert.size
+    }
+
     // --- Backup and Restore Logic ---
     fun backupDatabase(context: Context): Boolean {
         return try {

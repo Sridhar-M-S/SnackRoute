@@ -126,6 +126,9 @@ interface SalesDao {
     @Query("SELECT * FROM sales ORDER BY entryDate DESC")
     fun getAllSales(): Flow<List<SalesEntry>>
 
+    @Query("SELECT * FROM sales ORDER BY entryDate DESC")
+    suspend fun getAllSalesDirect(): List<SalesEntry>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertSales(sales: SalesEntry)
 

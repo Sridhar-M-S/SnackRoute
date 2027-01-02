@@ -3221,6 +3221,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             repository.initializeTimetableIfNeeded()
             checkAndPerformSundayTimetableReset(getApplication())
+            repository.backfillLegacySalesPayments()
             
             // Populate badges if empty
             if (repository.allBadges.first().isEmpty()) {
@@ -3839,7 +3840,35 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     _gamificationEvents.emit(GamificationEvent.XpGain(xpEarned, "Imported $successCount Sales Records"))
                     _gamificationEvents.emit(GamificationEvent.CoinGain(successCount * 10, "Imported $successCount Sales Records"))
                 }
-                _importSummary.value = summary
+                val importedPaymentsCount = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    val directCount = if (summary.parsedSalesPayments.isNotEmpty()) {
+                        insertImportedSalesPayments(summary.parsedSalesPayments)
+                    } else 0
+                    val backfillCount = repository.backfillLegacySalesPayments()
+                    directCount + backfillCount
+                }
+                if (summary.parsedSales.isNotEmpty() || importedPaymentsCount > 0) {
+                    val detail = if (importedPaymentsCount > 0) {
+                        "$importedPaymentsCount payment date record${if (importedPaymentsCount != 1) "s" else ""} imported"
+                    } else null
+                    recordExportChange(
+                        category = "Sales",
+                        changeType = "IMPORT",
+                        count = summary.parsedSales.size.coerceAtLeast(importedPaymentsCount),
+                        summarySentence = "${summary.parsedSales.size} sale${if (summary.parsedSales.size != 1) "s" else ""} imported from Excel",
+                        detailText = detail
+                    )
+                }
+                _importSummary.value = if (importedPaymentsCount > 0) {
+                    summary.copy(
+                        remarks = listOfNotNull(
+                            summary.remarks,
+                            "Payment history restored: $importedPaymentsCount record${if (importedPaymentsCount != 1) "s" else ""}"
+                        ).joinToString("\n")
+                    )
+                } else {
+                    summary
+                }
 
                 if (summary.errorRows.isNotEmpty()) {
                     val parsedErrors = summary.errorRows.mapIndexed { idx, row ->
@@ -4232,7 +4261,30 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val xpBefore = calculateTotalXpSnapshot(salesBefore, shopsBefore, badgesBefore, _bonusXp.value)
 
             repository.insertSales(salesEntry)
-            recordExportChange("Sales", "ADD", 1, "1 sale added for ${salesEntry.shopNumber} - ${salesEntry.productName} (${salesEntry.packetsSold} sold)")
+            if (!salesEntry.sessionId.isNullOrEmpty() && salesEntry.actualPaidAmount > 0.01) {
+                val payDate = salesEntry.paymentReceivedDate ?: if (salesEntry.status == "Paid") salesEntry.entryDate else null
+                if (payDate != null) {
+                    repository.insertSalesPayment(
+                        com.example.data.SalesPayment(
+                            sessionId = salesEntry.sessionId,
+                            shopNumber = salesEntry.shopNumber,
+                            amount = salesEntry.actualPaidAmount,
+                            paymentDate = payDate
+                        )
+                    )
+                }
+            }
+            val addPayFmt = SimpleDateFormat("dd MMM yyyy", Locale.getDefault())
+            val addDetail = buildString {
+                append("Status: ${salesEntry.status}")
+                if (salesEntry.actualPaidAmount > 0.01) {
+                    append(" • Paid: ₹${"%.2f".format(salesEntry.actualPaidAmount)}")
+                    salesEntry.paymentReceivedDate?.let {
+                        append(" • Received: ${addPayFmt.format(Date(it))}")
+                    }
+                }
+            }
+            recordExportChange("Sales", "ADD", 1, "1 sale added for ${salesEntry.shopNumber} - ${salesEntry.productName} (${salesEntry.packetsSold} sold)", addDetail)
             syncShopStartingDateOnSalesChange(salesEntry.shopNumber, null, salesEntry.entryDate, emptyList(), null)
 
             if (!salesEntry.remarks.isNullOrBlank()) {
@@ -4282,7 +4334,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val oldSalesDate = oldSale?.entryDate
 
             repository.updateSales(salesEntry)
-            recordExportChange("Sales", "UPDATE", 1, "1 sale updated for ${salesEntry.shopNumber} - ${salesEntry.productName}")
+            val updPayFmt = SimpleDateFormat("dd MMM yyyy", Locale.getDefault())
+            val updDetail = buildString {
+                append("Status: ${salesEntry.status}")
+                if (salesEntry.actualPaidAmount > 0.01) {
+                    append(" • Paid: ₹${"%.2f".format(salesEntry.actualPaidAmount)}")
+                    salesEntry.paymentReceivedDate?.let {
+                        append(" • Received: ${updPayFmt.format(Date(it))}")
+                    }
+                }
+            }
+            recordExportChange("Sales", "UPDATE", 1, "1 sale updated for ${salesEntry.shopNumber} - ${salesEntry.productName}", updDetail)
             syncShopStartingDateOnSalesChange(
                 salesEntry.shopNumber,
                 oldSalesDate,
@@ -4668,6 +4730,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         try {
             repository.updateSalesPayment(payment.copy(paymentDate = newPaymentDateMillis))
             repository.syncSessionPaymentSummary(payment.sessionId)
+            val fmt = SimpleDateFormat("dd MMM yyyy", Locale.getDefault())
+            val oldDateStr = fmt.format(Date(payment.paymentDate))
+            val newDateStr = fmt.format(Date(newPaymentDateMillis))
+            recordExportChange(
+                category = "Sales",
+                changeType = "UPDATE",
+                count = 1,
+                summarySentence = "Payment date updated for ${payment.shopNumber} (₹${"%.2f".format(payment.amount)})",
+                detailText = "Received date: $oldDateStr → $newDateStr"
+            )
         } catch (e: Exception) {
             triggerError(
                 module = "Sales Master",
@@ -4682,6 +4754,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         try {
             repository.deleteSalesPayment(payment)
             repository.syncSessionPaymentSummary(payment.sessionId)
+            val fmt = SimpleDateFormat("dd MMM yyyy", Locale.getDefault())
+            recordExportChange(
+                category = "Sales",
+                changeType = "DELETE",
+                count = 1,
+                summarySentence = "Payment removed for ${payment.shopNumber} (₹${"%.2f".format(payment.amount)})",
+                detailText = "Was received on: ${fmt.format(Date(payment.paymentDate))}"
+            )
         } catch (e: Exception) {
             triggerError(
                 module = "Sales Master",
@@ -4690,6 +4770,35 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 possibleReason = "Unable to delete payment record."
             )
         }
+    }
+
+    private suspend fun insertImportedSalesPayments(incoming: List<com.example.data.SalesPayment>): Int {
+        if (incoming.isEmpty()) return 0
+        val dayFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        fun paymentKey(p: com.example.data.SalesPayment): String {
+            val amountCents = Math.round(p.amount * 100.0)
+            return "${p.sessionId}|${p.shopNumber.uppercase(Locale.US)}|$amountCents|${dayFmt.format(Date(p.paymentDate))}"
+        }
+        val existingKeys = repository.getAllSalesPaymentsDirect().map { paymentKey(it) }.toMutableSet()
+        val toInsert = mutableListOf<com.example.data.SalesPayment>()
+        for (p in incoming) {
+            if (p.sessionId.isBlank() || p.amount <= 0.0) continue
+            val key = paymentKey(p)
+            if (existingKeys.add(key)) {
+                toInsert.add(p.copy(id = 0))
+            }
+        }
+        if (toInsert.isNotEmpty()) {
+            repository.insertSalesPayments(toInsert)
+        }
+        // Sync sales summary fields (status, paidAmount, latest paymentReceivedDate) for affected sessions
+        val affectedSessions = incoming.map { it.sessionId }.filter { it.isNotBlank() }.toSet()
+        for (sid in affectedSessions) {
+            if (repository.getPaymentsForSessionDirect(sid).isNotEmpty()) {
+                repository.syncSessionPaymentSummary(sid)
+            }
+        }
+        return toInsert.size
     }
 
     fun saveSalesSession(
@@ -4753,15 +4862,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     existingPayments.isEmpty() -> {
                         val oldPaid = oldSalesOfSession.sumOf { it.actualPaidAmount }.coerceAtLeast(0.0)
-                        val oldStatus = oldSalesOfSession.firstOrNull()?.status ?: "Pending"
-                        val oldPayDate = oldSalesOfSession.firstOrNull()?.paymentReceivedDate
-                        val oldEntryDate = oldSalesOfSession.firstOrNull()?.entryDate ?: entryDateForNew
+                        val oldPayDate = oldSalesOfSession.mapNotNull { it.paymentReceivedDate }.maxOrNull()
+                        val oldEntryDate = oldSalesOfSession.minOfOrNull { it.entryDate } ?: entryDateForNew
                         val defaultNowDate = paymentDateMillis ?: System.currentTimeMillis()
 
                         when {
-                            oldPayDate == null && oldStatus != "Paid" -> {
-                                // Legacy Pending or Partially Paid sale with no payment date yet:
-                                // record payment on the selected payment date (defaults to Today).
+                            oldPaid <= 0.01 -> {
+                                // Previously unpaid (Pending ₹0): record the newly received amount on selected date (defaults to Today).
                                 listOf(
                                     com.example.data.SalesPayment(
                                         sessionId = newSessionId,
@@ -4772,18 +4879,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                                 )
                             }
                             newTotalPaid > oldPaid + 0.01 -> {
-                                val list = mutableListOf<com.example.data.SalesPayment>()
-                                if (oldPaid > 0.01) {
-                                    list.add(
-                                        com.example.data.SalesPayment(
-                                            sessionId = newSessionId,
-                                            shopNumber = shopNo,
-                                            amount = oldPaid,
-                                            paymentDate = oldPayDate ?: oldEntryDate
-                                        )
-                                    )
-                                }
-                                list.add(
+                                // Previously Paid or Partially Paid: preserve the old paid amount on its original
+                                // payment/sale date, and record ONLY the newly paid balance delta on defaultNowDate!
+                                listOf(
+                                    com.example.data.SalesPayment(
+                                        sessionId = newSessionId,
+                                        shopNumber = shopNo,
+                                        amount = oldPaid,
+                                        paymentDate = oldPayDate ?: oldEntryDate
+                                    ),
                                     com.example.data.SalesPayment(
                                         sessionId = newSessionId,
                                         shopNumber = shopNo,
@@ -4791,9 +4895,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                                         paymentDate = defaultNowDate
                                     )
                                 )
-                                list
                             }
                             else -> {
+                                // No new money added (e.g., saving an already Paid or Partially Paid legacy sale):
+                                // NEVER overwrite its payment date with today; keep original payment/sale date.
                                 listOf(
                                     com.example.data.SalesPayment(
                                         sessionId = newSessionId,
@@ -4868,7 +4973,23 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 if (count == 1) "1 sale added for $shopNo ($shopNm)" else "$count sales added for $shopNo ($shopNm)"
             }
-            recordExportChange("Sales", changeType, count, headline)
+            val finalStatus = salesToPersist.firstOrNull()?.status ?: "Pending"
+            val payHistFmt = SimpleDateFormat("dd MMM yyyy", Locale.getDefault())
+            val detailSummary = buildString {
+                append("Status: $finalStatus")
+                if (newTotalPaid > 0.01) {
+                    append(" • Paid: ₹${"%.2f".format(newTotalPaid)}")
+                    val sortedPayDates = replacementPayments
+                        ?.sortedBy { it.paymentDate }
+                        ?.map { "₹${"%.0f".format(it.amount)} on ${payHistFmt.format(Date(it.paymentDate))}" }
+                    if (!sortedPayDates.isNullOrEmpty()) {
+                        append(" • Received: ${sortedPayDates.joinToString(", ")}")
+                    } else if (latestPaymentDate != null) {
+                        append(" • Received: ${payHistFmt.format(Date(latestPaymentDate))}")
+                    }
+                }
+            }
+            recordExportChange("Sales", changeType, count, headline, detailSummary)
 
             incrementSessionCombo()
 
@@ -5259,6 +5380,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val timetableList = repository.getDirectTimetableEntries()
             val salesTargetsList = repository.getAllSalesTargetsDirect()
             val invoicesList = repository.getAllInvoicesDirect()
+            val salesPaymentsList = repository.getAllSalesPaymentsDirect()
 
             // 1. Create Unified Excel File
             val excelFileName = "Unified_Backup_${System.currentTimeMillis()}.xlsx"
@@ -5282,7 +5404,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 productCostCalculations = pCostCalculations,
                 timetableEntries = timetableList,
                 salesTargets = salesTargetsList,
-                paymentInvoices = invoicesList
+                paymentInvoices = invoicesList,
+                salesPayments = salesPaymentsList
             )
 
             // Copy to fixed name for quick local restore
@@ -5772,6 +5895,7 @@ User Question: $userQuestion
                 val timetableList = repository.getDirectTimetableEntries()
                 val salesTargetsList = repository.getAllSalesTargetsDirect()
                 val invoicesList = repository.getAllInvoicesDirect()
+                val salesPaymentsList = repository.getAllSalesPaymentsDirect()
 
                 val success = com.example.utils.Exporter.exportAllUnified(
                     context = context,
@@ -5792,7 +5916,8 @@ User Question: $userQuestion
                     productCostCalculations = pCostCalculations,
                     timetableEntries = timetableList,
                     salesTargets = salesTargetsList,
-                    paymentInvoices = invoicesList
+                    paymentInvoices = invoicesList,
+                    salesPayments = salesPaymentsList
                 )
                 if (success) {
                     markExportSuccessful()
@@ -5935,6 +6060,30 @@ User Question: $userQuestion
                     skippedRowCounter += summary.skippedRows
                     failedRowCounter += summary.failedRowsCount
                     sheetMessages.add("Sales: Imported ${summary.successfullyImported}/${summary.totalRows}")
+                }
+
+                // 4b. Sales Payments History
+                val salesPaymentsSheet = com.example.utils.Exporter.getSheetIgnoreCaseAnyOf(
+                    workbook,
+                    listOf("Sales Payments", "Sales_Payments", "SalesPayments", "Payment History")
+                )
+                if (salesPaymentsSheet != null) {
+                    val parsedPayments = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        com.example.utils.Exporter.importSalesPayments(workbook, salesPaymentsSheet)
+                    }
+                    val insertedCount = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        insertImportedSalesPayments(parsedPayments)
+                    }
+                    totalRowCounter += parsedPayments.size
+                    successRowCounter += insertedCount
+                    skippedRowCounter += (parsedPayments.size - insertedCount).coerceAtLeast(0)
+                    sheetMessages.add("Sales Payments: Restored $insertedCount/${parsedPayments.size}")
+                }
+                val backfilledLegacyCount = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    repository.backfillLegacySalesPayments()
+                }
+                if (backfilledLegacyCount > 0) {
+                    sheetMessages.add("Legacy Payment Dates Backfilled: $backfilledLegacyCount")
                 }
 
                 // 5. Expenses

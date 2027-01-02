@@ -182,7 +182,10 @@ fun DashboardScreen(
 
             val sessionSales = salesBySession[pmt.sessionId] ?: continue
             val sessionTotal = sessionSales.sumOf { it.totalAmount }
-            val sessionProdCost = sessionSales.sumOf { (it.productionCostUsed ?: 0.0) * it.packetsSold }
+            val sessionProdCost = sessionSales.sumOf { s ->
+                if (s.productionCostUsed != null) s.productionCostUsed * s.packetsSold
+                else (s.totalAmount - s.totalProfit).coerceAtLeast(0.0)
+            }
             val sessionProfit = sessionTotal - sessionProdCost
             val profitRatio = if (sessionTotal > 0.0) sessionProfit / sessionTotal else 0.0
             val realizedProfit = pmt.amount * profitRatio
@@ -212,7 +215,11 @@ fun DashboardScreen(
             val payDate = sale.paymentReceivedDate ?: (if (sale.status == "Paid") sale.entryDate else null) ?: continue
             if (todayFormat.format(Date(payDate)) != todayStr) continue
 
-            val prodCost = (sale.productionCostUsed ?: 0.0) * sale.packetsSold
+            val prodCost = if (sale.productionCostUsed != null) {
+                sale.productionCostUsed * sale.packetsSold
+            } else {
+                (sale.totalAmount - sale.totalProfit).coerceAtLeast(0.0)
+            }
             val profit = sale.totalAmount - prodCost
             val profitRatio = if (sale.totalAmount > 0.0) profit / sale.totalAmount else 0.0
             val realizedProfit = paid * profitRatio
@@ -1914,7 +1921,13 @@ fun DashboardScreen(
                                     fontWeight = FontWeight.Bold,
                                     color = Color(0xFF4CAF50)
                                 )
-                                val oldCollectedToday = (todayTotalCashReceived - todayCollectedAmount).coerceAtLeast(0.0)
+                                val oldCollectedToday = remember(todayReceivedPaymentItems) {
+                                    val fmt = SimpleDateFormat("yyyyMMdd", Locale.getDefault())
+                                    val todayKey = fmt.format(Date())
+                                    todayReceivedPaymentItems
+                                        .filter { fmt.format(Date(it.saleDateMillis)) != todayKey }
+                                        .sumOf { it.receivedAmount }
+                                }
                                 if (oldCollectedToday > 0.01) {
                                     Text(
                                         text = "Includes ₹${"%,.2f".format(oldCollectedToday)} from previous pending/partial sales",

@@ -187,6 +187,7 @@ fun ReportsScreen(
 ) {
     val context = LocalContext.current
     val sales by viewModel.sales.collectAsStateWithLifecycle()
+    val salesPayments by viewModel.salesPayments.collectAsStateWithLifecycle()
     val shops by viewModel.shops.collectAsStateWithLifecycle()
     val locations by viewModel.locations.collectAsStateWithLifecycle()
 
@@ -449,7 +450,7 @@ fun ReportsScreen(
                     }
                     IconButton(
                         onClick = {
-                            Exporter.exportSales(context, sales)
+                            Exporter.exportSales(context, sales, salesPayments)
                             Toast.makeText(context, "Full Sales Ledger exported", Toast.LENGTH_SHORT).show()
                         },
                         modifier = Modifier.testTag("export_reports_all_button")

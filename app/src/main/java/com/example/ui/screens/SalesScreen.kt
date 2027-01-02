@@ -372,7 +372,10 @@ fun SalesScreen(
 
             val sessionTotal = sessionSales.sumOf { it.totalAmount }
             val matchingTotal = matchingSales.sumOf { it.totalAmount }
-            val matchingProdCost = matchingSales.sumOf { (it.productionCostUsed ?: 0.0) * it.packetsSold }
+            val matchingProdCost = matchingSales.sumOf { s ->
+                if (s.productionCostUsed != null) s.productionCostUsed * s.packetsSold
+                else (s.totalAmount - s.totalProfit).coerceAtLeast(0.0)
+            }
             val matchingProfit = matchingTotal - matchingProdCost
 
             // If filtering by specific product/category/price inside a multi-product session, attribute proportionally
@@ -414,7 +417,11 @@ fun SalesScreen(
             val payDate = sale.paymentReceivedDate ?: (if (sale.status == "Paid") sale.entryDate else null) ?: continue
             if (!matchesPaymentDate(payDate)) continue
 
-            val prodCost = (sale.productionCostUsed ?: 0.0) * sale.packetsSold
+            val prodCost = if (sale.productionCostUsed != null) {
+                sale.productionCostUsed * sale.packetsSold
+            } else {
+                (sale.totalAmount - sale.totalProfit).coerceAtLeast(0.0)
+            }
             val profit = sale.totalAmount - prodCost
             val profitRatio = if (sale.totalAmount > 0.0) profit / sale.totalAmount else 0.0
             val realizedProfit = paid * profitRatio
@@ -955,7 +962,7 @@ fun SalesScreen(
                             Icon(Icons.Default.Upload, contentDescription = "Import Excel")
                         }
                         IconButton(
-                            onClick = { Exporter.exportSales(context, filteredSales) },
+                            onClick = { Exporter.exportSales(context, filteredSales, allSalesPayments) },
                             modifier = Modifier.testTag("export_sales_button")
                         ) {
                             Icon(Icons.Default.Download, contentDescription = "Export Excel")
@@ -1431,6 +1438,9 @@ fun SalesScreen(
                         }
                     }
                 } else {
+                    val paymentsBySessionMap = remember(allSalesPayments) {
+                        allSalesPayments.groupBy { it.sessionId }.mapValues { (_, list) -> list.sortedBy { it.paymentDate } }
+                    }
                     LazyColumn(
                         state = listState,
                         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -1438,13 +1448,27 @@ fun SalesScreen(
                         modifier = Modifier.weight(1f)
                     ) {
                         items(filteredSales, key = { it.id }) { sale ->
+                            val cardPayments = if (!sale.sessionId.isNullOrEmpty()) {
+                                paymentsBySessionMap[sale.sessionId] ?: emptyList()
+                            } else emptyList()
                             SalesCard(
                                 sale = sale,
+                                sessionPayments = cardPayments,
                                 onEdit = {
                                     selectedSalesForEdit = sale
                                     entryDateMillis = sale.entryDate
-                                    // When editing an existing sale to record a new payment, default to TODAY
-                                    paymentReceivedDateMillis = System.currentTimeMillis()
+                                    val existingEditPayments = if (!sale.sessionId.isNullOrEmpty()) {
+                                        paymentsBySessionMap[sale.sessionId] ?: emptyList()
+                                    } else emptyList()
+                                    // For an already fully Paid sale, keep its existing payment date (or sale date).
+                                    // Only default to TODAY when a sale still has a pending/partial balance to collect.
+                                    paymentReceivedDateMillis = if (sale.status == "Paid") {
+                                        existingEditPayments.maxOfOrNull { it.paymentDate }
+                                            ?: sale.paymentReceivedDate
+                                            ?: sale.entryDate
+                                    } else {
+                                        System.currentTimeMillis()
+                                    }
                                     isPaymentDateManuallySet = false
                                     selectedShopNumber = sale.shopNumber
                                     payStatus = sale.status
@@ -2155,23 +2179,54 @@ fun SalesScreen(
                                     }
                                 }
 
-                                // Independent Payment Received Date Picker (defaults to Today when editing a sale,
-                                // or Sale Date when creating a new sale).
+                                // Independent Payment Received Date Picker:
+                                // - On new sales: defaults to Sale Date.
+                                // - On already-Paid edits with no new amount added: defaults to existing payment/sale date.
+                                // - On Pending / Partially Paid edits adding new money: defaults to TODAY (applies ONLY to the new delta).
                                 val currentEnteredPaid = when (payStatus) {
                                     "Paid" -> grandTotalAmount
                                     else -> partialPaidAmountStr.toDoubleOrNull() ?: 0.0
                                 }
+                                val oldSessionPaidForEdit = remember(selectedSalesForEdit, sales, allSalesPayments, isEdit) {
+                                    if (!isEdit || selectedSalesForEdit == null) 0.0
+                                    else {
+                                        val sid = selectedSalesForEdit!!.sessionId
+                                        if (!sid.isNullOrEmpty()) {
+                                            val pmts = allSalesPayments.filter { it.sessionId == sid }
+                                            if (pmts.isNotEmpty()) pmts.sumOf { it.amount }
+                                            else sales.filter { it.sessionId == sid }.sumOf { it.actualPaidAmount }
+                                        } else {
+                                            selectedSalesForEdit!!.actualPaidAmount
+                                        }
+                                    }
+                                }
+                                val newPaymentDelta = (currentEnteredPaid - oldSessionPaidForEdit).coerceAtLeast(0.0)
+                                val isAddingNewPaymentOnEdit = isEdit && newPaymentDelta > 0.01
                                 if (currentEnteredPaid > 0.0 || payStatus == "Paid" || payStatus == "Partially Paid") {
                                     val payDateFmt = SimpleDateFormat("dd MMM yyyy", Locale.getDefault())
+                                    val fieldLabel = when {
+                                        !isEdit -> "Payment Received Date"
+                                        isAddingNewPaymentOnEdit -> "Payment Received Date (New Payment)"
+                                        else -> "Payment Received Date"
+                                    }
+                                    val helperText = when {
+                                        !isEdit -> "Defaults to sale date. Tap to change if paid on another day."
+                                        isAddingNewPaymentOnEdit && oldSessionPaidForEdit > 0.01 ->
+                                            "Previously paid: ₹${"%.2f".format(oldSessionPaidForEdit)} • New payment on ${payDateFmt.format(Date(paymentReceivedDateMillis))}: ₹${"%.2f".format(newPaymentDelta)}"
+                                        isAddingNewPaymentOnEdit ->
+                                            "Defaults to today. Applies to ₹${"%.2f".format(newPaymentDelta)} received now."
+                                        else ->
+                                            "Existing payment date preserved. To change an earlier payment's date, use Recorded Payment History below."
+                                    }
                                     Box(modifier = Modifier.fillMaxWidth()) {
                                         OutlinedTextField(
                                             value = payDateFmt.format(Date(paymentReceivedDateMillis)),
                                             onValueChange = {},
-                                            label = { Text(if (isEdit) "Payment Received Date (New Payment)" else "Payment Received Date") },
+                                            label = { Text(fieldLabel) },
                                             readOnly = true,
                                             supportingText = {
                                                 Text(
-                                                    text = if (isEdit) "Defaults to today. Applies to any newly added paid amount." else "Defaults to sale date. Tap to change if paid on another day.",
+                                                    text = helperText,
                                                     fontSize = 11.sp
                                                 )
                                             },
@@ -2638,6 +2693,7 @@ fun SummaryRow(label: String, value: String, color: Color = MaterialTheme.colorS
 @Composable
 fun SalesCard(
     sale: SalesEntry,
+    sessionPayments: List<com.example.data.SalesPayment> = emptyList(),
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onNavigateToShop: () -> Unit
@@ -2782,7 +2838,19 @@ fun SalesCard(
                     )
                 }
             }
-            if (sale.paymentReceivedDate != null && sale.actualPaidAmount > 0.0) {
+            if (sessionPayments.size > 1) {
+                val shortFmt = SimpleDateFormat("dd MMM", Locale.getDefault())
+                val summary = sessionPayments.joinToString(", ") { p ->
+                    "₹${"%.0f".format(p.amount)} (${shortFmt.format(Date(p.paymentDate))})"
+                }
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "Payments: $summary",
+                    fontSize = 10.sp,
+                    color = Color(0xFF4CAF50),
+                    fontWeight = FontWeight.Medium
+                )
+            } else if (sale.paymentReceivedDate != null && sale.actualPaidAmount > 0.0) {
                 val saleDayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(sale.entryDate))
                 val payDayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(sale.paymentReceivedDate))
                 if (saleDayStr != payDayStr) {
